@@ -1,0 +1,318 @@
+---
+title: "Canvas: Building Workflows with Task Primitives"
+description: "Compose parallel and sequential workflows with Celery Canvas: signatures, chain, group, chord, chunks, map, and starmap for distributed task pipelines."
+---
+
+Canvas is Celery's workflow composition system. It lets you describe complex multi-step, parallel, and conditional pipelines as objects that can be serialized, passed between processes, and executed on workers. Every Canvas primitive is itself a signature, so they can be combined freely.
+
+## Signatures
+
+A signature wraps a task invocation — its name, arguments, keyword arguments, and execution options — into a single reusable object. You can pass signatures to other functions, serialize them over the wire, and call them later.
+
+<Steps>
+  <Step title="Create a signature three ways">
+    ```python
+    from celery import signature
+
+    # By task name
+    signature('tasks.add', args=(2, 2), countdown=10)
+
+    # Via the task's .signature() method
+    add.signature((2, 2), countdown=10)
+
+    # Via the .s() shortcut (most common)
+    add.s(2, 2)
+    ```
+  </Step>
+  <Step title="Inspect the signature">
+    ```python
+    s = add.signature((2, 2), {'debug': True}, countdown=10)
+    s.args      # (2, 2)
+    s.kwargs    # {'debug': True}
+    s.options   # {'countdown': 10}
+    ```
+  </Step>
+  <Step title="Call the signature">
+    ```python
+    # Execute in a worker
+    add.s(2, 2).delay()
+    add.s(2, 2).apply_async(countdown=1)
+
+    # Execute inline in the current process
+    add.s(2, 2)()   # returns 4
+    ```
+  </Step>
+</Steps>
+
+### Partial signatures
+
+Signatures act as partials — you can leave arguments incomplete and fill them in later. Additional args passed to `delay` or `apply_async` are **prepended** to the signature args:
+
+```python
+partial = add.s(2)     # incomplete signature
+partial.delay(4)       # → add(4, 2) = 6
+partial.apply_async((4,))  # same
+```
+
+### Immutable signatures
+
+Use `.si()` to create an immutable signature. An immutable signature ignores any extra arguments passed to it, including the return value injected by a parent task in a chain:
+
+```python
+# Immutable — result of previous task is NOT forwarded
+add.si(2, 2)
+
+# Equivalent longhand
+add.signature((2, 2), immutable=True)
+```
+
+This is essential when a callback should always run with fixed arguments regardless of what the preceding task returned.
+
+### Setting options with `.set()`
+
+Because `.s()` doesn't accept options, use `.set()` to configure execution options on an existing signature:
+
+```python
+add.s(2, 2).set(countdown=1)
+```
+
+## chain — sequential execution
+
+A chain links tasks so that each task's return value becomes the first argument of the next task. Use the `|` operator for a clean pipe-style syntax:
+
+```python
+from celery import chain
+from proj.tasks import add, mul
+
+# (4 + 4) * 8 * 10 = 640
+res = chain(add.s(4, 4), mul.s(8), mul.s(10))()
+res.get()         # 640
+res.parent.get()  # 64  (intermediate result)
+```
+
+The `|` operator builds chains identically:
+
+```python
+(add.s(2, 2) | mul.s(8) | mul.s(10)).apply_async()
+```
+
+### Independent tasks in a chain
+
+When you don't want to pass results forward, use immutable signatures throughout:
+
+```python
+res = (add.si(2, 2) | add.si(4, 4) | add.si(8, 8))()
+res.get()          # 16  (result of last task only)
+res.parent.get()   # 8
+```
+
+### Error callbacks on chains
+
+Attach an error handler to any signature in a chain:
+
+```python
+import os
+from proj.celery import app
+
+@app.task
+def log_error(request, exc, traceback):
+    with open(os.path.join('/var/errors', request.id), 'a') as fh:
+        print('--\n\n{0} {1} {2}'.format(
+            request.id, exc, traceback), file=fh)
+
+add.s(2, 2).on_error(log_error.s()).delay()
+```
+
+## group — parallel execution
+
+A `group` dispatches a list of signatures in parallel and returns a `GroupResult` that tracks all subtask results as a unit:
+
+```python
+from celery import group
+from proj.tasks import add
+
+# Execute all 10 tasks in parallel
+res = group(add.s(i, i) for i in range(10))()
+res.get(timeout=1)
+# [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+```
+
+### GroupResult API
+
+`GroupResult` wraps a list of `AsyncResult` instances and exposes collective operations:
+
+```python
+job = group([
+    add.s(2, 2),
+    add.s(4, 4),
+    add.s(8, 8),
+    add.s(16, 16),
+    add.s(32, 32),
+])
+result = job.apply_async()
+
+result.ready()           # True if all subtasks finished
+result.successful()      # True if all succeeded
+result.failed()          # True if any failed
+result.completed_count() # number of successful subtasks
+result.get()             # [4, 8, 16, 32, 64]
+result.revoke()          # revoke all subtasks
+```
+
+<Warning>
+Tasks in a group must not ignore their results. If `task_ignore_result` is `True` globally, override it per-task with `ignore_result=False`.
+</Warning>
+
+### Chaining a group with another task
+
+Appending a task after a group automatically promotes the construct to a chord:
+
+```python
+from celery import group
+from proj.tasks import add, tsum
+
+c3 = (group(add.s(i, i) for i in range(10)) | tsum.s())
+res = c3()
+res.get()  # 90
+```
+
+## chord — parallel with callback
+
+A chord is a `group` paired with a callback. The callback fires once all tasks in the header group have completed, receiving the list of their results:
+
+```python
+from celery import chord
+from tasks import add, tsum
+
+# Sum of 0+0, 1+1, ... 9+9
+res = chord(add.s(i, i) for i in range(10))(tsum.s())
+res.get()  # 90
+```
+
+Break the chord down explicitly:
+
+```python
+callback = tsum.s()
+header = [add.s(i, i) for i in range(100)]
+result = chord(header)(callback)
+result.get()  # 9900
+```
+
+Use an immutable callback when the callback should not receive the group's results:
+
+```python
+chord(
+    (import_contact.s(c) for c in contacts),
+    notify_complete.si(import_id)
+).apply_async()
+```
+
+### Chord error handling
+
+If any header task raises an exception, the chord callback transitions to `FAILURE` with a `ChordError`. The remaining header tasks still execute. Handle chord failures by attaching an errback to the callback:
+
+```python
+@app.task
+def on_chord_error(request, exc, traceback):
+    print('Task {0!r} raised error: {1!r}'.format(request.id, exc))
+
+c = (group(add.s(i, i) for i in range(10)) |
+     tsum.s().on_error(on_chord_error.s())).delay()
+```
+
+<Note>
+Chords require a result backend. They are not supported with the RPC result backend. All tasks inside a chord must store their results — use `ignore_result=False` if you have a global override.
+</Note>
+
+### Nested workflows
+
+Chains, groups, and chords combine freely. You can nest them to model complex pipelines:
+
+```python
+# ((4 + 16) * 2 + 4) * 8 = 352
+c2 = (add.s(4, 16) | mul.s(2) | (add.s(4) | mul.s(8)))
+res = c2()
+res.get()  # 352
+
+# Fan-out on new user signup
+new_user_workflow = (create_user.s() | group(
+    import_contacts.s(),
+    send_welcome_email.s()
+))
+new_user_workflow.delay(
+    username='artv',
+    first='Art',
+    last='Vandelay',
+    email='art@vandelay.com'
+)
+```
+
+<Warning>
+With complex nested workflows, the default JSON serializer can drastically inflate message sizes due to recursive references. The `pickle` serializer avoids this and may be preferable for large Canvas pipelines.
+</Warning>
+
+## map and starmap — apply over sequences
+
+`map` and `starmap` are built-in tasks that call your task for each element in a sequence. Unlike `group`, they send a single task message and execute sequentially.
+
+### map
+
+```python
+# Equivalent to [tsum(range(10)), tsum(range(100))]
+~tsum.map([list(range(10)), list(range(100))])
+# [45, 4950]
+```
+
+### starmap
+
+Use `starmap` when each element is itself a tuple of arguments:
+
+```python
+# Equivalent to [add(i, i) for i in range(10)]
+~add.starmap(zip(range(10), range(10)))
+# [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+```
+
+Both are signature objects and can be used inside groups and chains:
+
+```python
+# Schedule the starmap 10 seconds from now
+add.starmap(zip(range(10), range(10))).apply_async(countdown=10)
+```
+
+## chunks — divide work into batches
+
+`chunks` splits a large iterable into equal-sized batches, creating one task per chunk. This reduces messaging overhead when processing millions of items:
+
+```python
+from proj.tasks import add
+
+# 100 items split into 10 chunks of 10
+res = add.chunks(zip(range(100), range(100)), 10)()
+res.get()
+# [[0, 2, ..., 18], [20, 22, ..., 38], ..., [180, 182, ..., 198]]
+```
+
+Use `apply_async()` to send the chunk tasks from a worker instead of the current process:
+
+```python
+add.chunks(zip(range(100), range(100)), 10).apply_async()
+```
+
+Convert chunks to a group to gain full `GroupResult` functionality, or add staggered countdowns:
+
+```python
+grp = add.chunks(zip(range(100), range(100)), 10).group()
+grp.skew(start=1, stop=10)()  # stagger each chunk by 1 second
+```
+
+## Primitive summary
+
+| Primitive | Sends | Execution | Use when |
+|---|---|---|---|
+| `chain` | N messages | Sequential | Each step depends on the previous result |
+| `group` | N messages | Parallel | Tasks are independent |
+| `chord` | N + 1 messages | Parallel + callback | Need to aggregate parallel results |
+| `map` | 1 message | Sequential | Iterating over a list in one task |
+| `starmap` | 1 message | Sequential | Iterating with multi-arg tuples |
+| `chunks` | N/chunk messages | Parallel chunks | Large iterables, reduce message overhead |

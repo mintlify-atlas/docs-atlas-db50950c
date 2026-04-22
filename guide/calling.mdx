@@ -1,0 +1,311 @@
+---
+title: "Calling Tasks: apply_async, delay, and Results"
+description: "Invoke Celery tasks with delay(), apply_async(), or direct calls. Control timing with countdown and eta, retrieve results, and revoke tasks at runtime."
+---
+
+Celery provides a uniform calling API shared by task instances and Canvas primitives. Understanding the three invocation methods — and when to use each — lets you control exactly how and when work is dispatched to your workers.
+
+## The three invocation methods
+
+<CardGroup cols={3}>
+  <Card title="delay()" icon="bolt">
+    Convenience shortcut. Sends a task message. Accepts only positional and keyword arguments — no execution options.
+  </Card>
+  <Card title="apply_async()" icon="settings">
+    Full API. Sends a task message with complete control over execution options like countdown, eta, queue, and priority.
+  </Card>
+  <Card title="Calling directly" icon="terminal">
+    Executes the task inline in the current process. No message is sent. Useful for testing.
+  </Card>
+</CardGroup>
+
+```python
+@app.task
+def add(x, y):
+    return x + y
+
+# delay — clean and concise
+add.delay(4, 4)
+
+# apply_async — same call, with options available
+add.apply_async(args=[4, 4])
+
+# direct call — runs in the current process, no worker involved
+add(4, 4)
+```
+
+<Tip>
+Use `delay()` when you only need to send the task. Switch to `apply_async()` when you need execution options like `countdown`, `eta`, `queue`, or `priority`.
+</Tip>
+
+## apply_async options
+
+### Countdown and eta
+
+`countdown` delays execution by N seconds from now. `eta` specifies an exact `datetime` for earliest execution:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+# Execute at least 3 seconds from now
+result = add.apply_async((2, 2), countdown=3)
+
+# Execute no earlier than tomorrow at the same time
+tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+add.apply_async((2, 2), eta=tomorrow)
+```
+
+<Warning>
+Workers fetch tasks with `countdown` or `eta` immediately and hold them in memory until scheduled time. For tasks far in the future, this consumes RAM and — with Redis as broker — can cause redelivery if `countdown` exceeds `visibility_timeout`. Use database-backed periodic tasks for long-horizon scheduling instead.
+</Warning>
+
+### Expiration
+
+The `expires` argument marks a task as `REVOKED` if it hasn't started by the given deadline. Accepts seconds or a `datetime`:
+
+```python
+# Expire 60 seconds after publishing
+add.apply_async((10, 10), expires=60)
+
+# Expire at a specific moment
+add.apply_async(
+    (10, 10),
+    expires=datetime.now(timezone.utc) + timedelta(days=1)
+)
+```
+
+### Queue and routing
+
+Route a task to a specific queue:
+
+```python
+add.apply_async(queue='priority.high')
+```
+
+Start a worker that consumes from that queue:
+
+```bash
+celery -A proj worker -l INFO -Q celery,priority.high
+```
+
+For advanced AMQP routing you can also set `exchange`, `routing_key`, and `priority`:
+
+```python
+# priority: 0–255, with 255 highest on RabbitMQ
+# Note: Redis reverses this — 0 is highest on Redis
+add.apply_async(args=[2, 2], priority=5)
+```
+
+### Retry on send failure
+
+Celery retries message publishing automatically on connection failure. Disable it or customize the policy:
+
+```python
+# Disable retry entirely
+add.apply_async((2, 2), retry=False)
+
+# Custom retry policy
+add.apply_async((2, 2), retry=True, retry_policy={
+    'max_retries': 3,
+    'interval_start': 0,
+    'interval_step': 0.2,
+    'interval_max': 0.2,
+})
+```
+
+### Ignoring results
+
+Skip result storage when you never need the return value:
+
+```python
+result = add.apply_async((1, 2), ignore_result=True)
+result.get()  # returns None
+```
+
+### Custom task ID
+
+Assign your own task ID instead of the auto-generated UUID:
+
+```python
+add.apply_async((2, 2), task_id='my-unique-task-id')
+```
+
+## Quick reference
+
+| Call | Equivalent |
+|---|---|
+| `T.delay(arg, kwarg=value)` | `T.apply_async(args=(arg,), kwargs={'kwarg': value})` |
+| `T.apply_async(countdown=10)` | Execute 10 seconds from now |
+| `T.apply_async(eta=dt)` | Execute no earlier than `dt` |
+| `T.apply_async(countdown=60, expires=120)` | Execute in 1 min, expire after 2 min |
+
+## Linking callbacks and errbacks
+
+Attach a callback task that runs when the parent task succeeds. The return value of the parent is prepended to the callback's arguments:
+
+```python
+# (2 + 2) then add 16 → result is 20
+add.apply_async((2, 2), link=add.s(16))
+```
+
+Attach multiple callbacks as a list — all receive the parent's return value:
+
+```python
+add.apply_async((2, 2), link=[add.s(16), other_task.s()])
+```
+
+Attach an errback that fires on failure. The worker calls the errback function directly (not as a task), passing the raw request, exception, and traceback:
+
+```python
+@app.task
+def error_handler(request, exc, traceback):
+    print('Task {0} raised exception: {1!r}\n{2!r}'.format(
+          request.id, exc, traceback))
+
+add.apply_async((2, 2), link_error=error_handler.s())
+```
+
+<Note>
+In practice you'll use `chain`, `group`, and `chord` from Canvas rather than `link` directly. The `link` option is an internal primitive on which those higher-level constructs are built.
+</Note>
+
+## Getting results with AsyncResult
+
+`apply_async()` and `delay()` both return an `AsyncResult`. Call `.get()` to block until the task is ready:
+
+```python
+result = add.delay(4, 4)
+value = result.get(timeout=10)  # raises TimeoutError if not ready in 10 s
+print(value)  # 8
+```
+
+Inspect state without blocking:
+
+```python
+result.state      # 'PENDING', 'STARTED', 'SUCCESS', 'FAILURE', 'RETRY', 'REVOKED'
+result.result     # return value on SUCCESS, exception on FAILURE
+result.traceback  # traceback string on FAILURE, None otherwise
+result.ready()    # True if task has finished (SUCCESS or FAILURE)
+result.successful()  # True if state is SUCCESS
+result.failed()   # True if state is FAILURE
+```
+
+### Tracking progress with on_message
+
+For long-running tasks that emit custom state updates, use `on_message` to receive every state transition:
+
+```python
+@app.task(bind=True)
+def hello(self, a, b):
+    time.sleep(1)
+    self.update_state(state='PROGRESS', meta={'progress': 50})
+    time.sleep(1)
+    self.update_state(state='PROGRESS', meta={'progress': 90})
+    time.sleep(1)
+    return 'hello world: %i' % (a + b)
+```
+
+```python
+def on_raw_message(body):
+    print(body)
+
+r = hello.apply_async(args=(1, 1))
+print(r.get(on_message=on_raw_message, propagate=False))
+```
+
+## Revoking tasks
+
+Revoke a task to prevent it from running. Workers keep an in-memory list of revoked task IDs and skip them when encountered:
+
+<Tabs>
+  <Tab title="Via AsyncResult">
+    ```python
+    result = add.delay(2, 2)
+    result.revoke()
+    ```
+  </Tab>
+  <Tab title="Via task ID">
+    ```python
+    from celery.result import AsyncResult
+
+    AsyncResult('d9078da5-9915-40a0-bfa1-392c7bde42ed').revoke()
+    ```
+  </Tab>
+  <Tab title="Via control API">
+    ```python
+    app.control.revoke('d9078da5-9915-40a0-bfa1-392c7bde42ed')
+
+    # Terminate an already-running task
+    app.control.revoke(
+        'd9078da5-9915-40a0-bfa1-392c7bde42ed',
+        terminate=True,
+        signal='SIGKILL',
+    )
+    ```
+  </Tab>
+  <Tab title="Bulk revoke">
+    ```python
+    app.control.revoke([
+        '7993b0aa-1f0b-4780-9af0-c47c0858b3f2',
+        'f565793e-b041-4b2b-9ca4-dca22762a55d',
+        'd9d35e03-2997-42d0-a13e-64a66b88a618',
+    ])
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+The revoke list is in memory. If all workers restart, revoked IDs are lost. Use `--statedb` to persist the list across restarts:
+
+```bash
+celery -A proj worker -l INFO --statedb=/var/run/celery/worker.state
+```
+</Warning>
+
+## Serializers
+
+Celery serializes task arguments into messages. The default serializer is JSON, which supports strings, numbers, booleans, lists, and dicts.
+
+<Tabs>
+  <Tab title="JSON (default)">
+    Cross-language, safe, human-readable. Does not support dates, decimals, or binary natively.
+
+    ```python
+    add.apply_async((2, 2), serializer='json')
+    ```
+  </Tab>
+  <Tab title="pickle">
+    Supports all built-in Python types. Python-only. Enables arbitrary code execution — restrict `accept_content` in production.
+
+    ```python
+    add.apply_async((2, 2), serializer='pickle')
+    ```
+  </Tab>
+  <Tab title="msgpack">
+    Binary format, faster and more compact than JSON. Install with `pip install celery[msgpack]`.
+
+    ```python
+    add.apply_async((2, 2), serializer='msgpack')
+    ```
+  </Tab>
+</Tabs>
+
+The serializer is resolved in this order:
+1. `serializer` execution option passed to `apply_async`
+2. `Task.serializer` attribute
+3. `task_serializer` app setting
+
+## Connection error handling
+
+If the broker is unreachable when you call `apply_async` or `delay`, Celery raises `kombu.exceptions.OperationalError` after exhausting retries:
+
+```python
+from celery.utils.log import get_logger
+
+logger = get_logger(__name__)
+
+try:
+    add.delay(2, 2)
+except add.OperationalError as exc:
+    logger.exception('Sending task raised: %r', exc)
+```

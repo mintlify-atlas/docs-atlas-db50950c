@@ -1,0 +1,343 @@
+---
+title: "Running Celery as a System Daemon"
+description: "Deploy Celery workers and beat schedulers as long-running system services using systemd, celery multi, or supervisord for production environments."
+---
+
+Running `celery worker` in a terminal is fine for development, but production deployments need workers that start automatically on boot, restart on failure, write logs to predictable locations, and run as an unprivileged OS user. This guide covers systemd (the standard on modern Linux distributions) and `celery multi` for deployments where systemd is unavailable or impractical.
+
+## Checking for systemd
+
+Most modern Linux distributions use systemd. Verify it is present:
+
+```bash
+systemctl --version
+```
+
+If you see output with a systemd version number, follow the [systemd instructions](#systemd) below. If not, see the [generic init.d scripts](https://github.com/celery/celery/tree/main/extra/generic-init.d/) in the Celery repository.
+
+---
+
+## systemd
+
+The Celery repository ships example systemd unit files in [`extra/systemd/`](https://github.com/celery/celery/tree/main/extra/systemd/). The pattern uses a shared environment file (`/etc/conf.d/celery`) that both the worker and beat service units read.
+
+### Environment file
+
+Create `/etc/conf.d/celery`:
+
+```bash
+# Name of nodes to start (space-separated for multiple workers)
+CELERYD_NODES="w1"
+# CELERYD_NODES="w1 w2 w3"
+
+# Absolute path to the celery executable
+CELERY_BIN="/usr/local/bin/celery"
+# CELERY_BIN="/virtualenvs/proj/bin/celery"
+
+# Celery application instance
+CELERY_APP="proj"
+# CELERY_APP="proj.tasks:app"
+
+# Extra arguments passed to celery worker
+CELERYD_OPTS="--time-limit=300 --concurrency=8"
+
+# %n is replaced with the first part of the node name
+# %I is replaced with the child process index (important for prefork)
+CELERYD_PID_FILE="/var/run/celery/%n.pid"
+CELERYD_LOG_FILE="/var/log/celery/%n%I.log"
+CELERYD_LOG_LEVEL="INFO"
+
+# Celery Beat paths (if you run beat as a separate service)
+CELERYBEAT_PID_FILE="/var/run/celery/beat.pid"
+CELERYBEAT_LOG_FILE="/var/log/celery/beat.log"
+```
+
+<Note>
+  Use `%I` in the log file name when using the prefork pool. Without it, multiple child processes share a single log file and produce garbled output due to write races.
+</Note>
+
+### Worker service unit
+
+Create `/etc/systemd/system/celery.service`:
+
+```ini
+[Unit]
+Description=Celery Service
+After=network.target
+
+[Service]
+Type=forking
+User=celery
+Group=celery
+EnvironmentFile=/etc/conf.d/celery
+WorkingDirectory=/opt/celery
+ExecStart=/bin/sh -c '${CELERY_BIN} -A $CELERY_APP multi start $CELERYD_NODES \
+    --pidfile=${CELERYD_PID_FILE} --logfile=${CELERYD_LOG_FILE} \
+    --loglevel="${CELERYD_LOG_LEVEL}" $CELERYD_OPTS'
+ExecStop=/bin/sh -c '${CELERY_BIN} multi stopwait $CELERYD_NODES \
+    --pidfile=${CELERYD_PID_FILE} --logfile=${CELERYD_LOG_FILE} \
+    --loglevel="${CELERYD_LOG_LEVEL}"'
+ExecReload=/bin/sh -c '${CELERY_BIN} -A $CELERY_APP multi restart $CELERYD_NODES \
+    --pidfile=${CELERYD_PID_FILE} --logfile=${CELERYD_LOG_FILE} \
+    --loglevel="${CELERYD_LOG_LEVEL}" $CELERYD_OPTS'
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Beat service unit
+
+Create `/etc/systemd/system/celerybeat.service`:
+
+```ini
+[Unit]
+Description=Celery Beat Service
+After=network.target
+
+[Service]
+Type=simple
+User=celery
+Group=celery
+EnvironmentFile=/etc/conf.d/celery
+WorkingDirectory=/opt/celery
+ExecStart=/bin/sh -c '${CELERY_BIN} -A ${CELERY_APP} beat \
+    --pidfile=${CELERYBEAT_PID_FILE} \
+    --logfile=${CELERYBEAT_LOG_FILE} --loglevel=${CELERYD_LOG_LEVEL}'
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Enabling and starting the services
+
+<Steps>
+  <Step title="Create runtime directories">
+    Use `systemd-tmpfiles` to create the log and PID directories and set ownership:
+
+    Create `/etc/tmpfiles.d/celery.conf`:
+
+    ```bash
+    d /run/celery  0755 celery celery -
+    d /var/log/celery 0755 celery celery -
+    ```
+
+    Apply it immediately:
+
+    ```bash
+    systemd-tmpfiles --create /etc/tmpfiles.d/celery.conf
+    ```
+  </Step>
+
+  <Step title="Reload systemd">
+    After creating or modifying unit files, reload the systemd daemon so it picks up the changes:
+
+    ```bash
+    systemctl daemon-reload
+    ```
+  </Step>
+
+  <Step title="Enable services for automatic start on boot">
+    ```bash
+    systemctl enable celery.service
+    systemctl enable celerybeat.service
+    ```
+  </Step>
+
+  <Step title="Start the services">
+    ```bash
+    systemctl start celery.service
+    systemctl start celerybeat.service
+    ```
+  </Step>
+
+  <Step title="Verify">
+    ```bash
+    systemctl status celery.service
+    systemctl status celerybeat.service
+
+    # Tail the logs
+    journalctl -u celery.service -f
+    ```
+  </Step>
+</Steps>
+
+### Adding broker dependencies
+
+If RabbitMQ or Redis is managed by systemd on the same host, add it as a dependency in the `[Unit]` section:
+
+```ini
+[Unit]
+Description=Celery Service
+After=network.target rabbitmq-server.service
+Requires=rabbitmq-server.service
+```
+
+---
+
+## celery multi
+
+`celery multi` is a command-line tool for managing multiple worker nodes without systemd. It handles starting, stopping, and restarting named worker processes and is useful for non-root users and for environments without systemd.
+
+### Basic usage
+
+```bash
+# Start a worker named worker1
+celery -A proj multi start worker1 \
+    --pidfile="$HOME/run/celery/%n.pid" \
+    --logfile="$HOME/log/celery/%n%I.log"
+
+# Restart it
+celery -A proj multi restart worker1 \
+    --logfile="$HOME/log/celery/%n%I.log" \
+    --pidfile="$HOME/run/celery/%n.pid"
+
+# Stop and wait for it to finish
+celery multi stopwait worker1 \
+    --pidfile="$HOME/run/celery/%n.pid"
+```
+
+### Multiple workers with per-node configuration
+
+```bash
+# Start three workers with different concurrency settings
+celery -A proj multi start worker1 worker2 worker3 \
+    --concurrency=8 \
+    --concurrency:worker2=4 \
+    --concurrency:worker3=2 \
+    --logfile=/var/log/celery/%n%I.log \
+    --pidfile=/var/run/celery/%n.pid
+```
+
+---
+
+## init.d configuration reference
+
+If you use the generic init.d scripts from `extra/generic-init.d/`, configure them via `/etc/default/celeryd`:
+
+```bash
+# Worker node names (space-separated)
+CELERYD_NODES="worker1"
+
+# Path to celery binary
+CELERY_BIN="/usr/local/bin/celery"
+
+# Application instance
+CELERY_APP="proj"
+
+# Working directory (must contain your app module)
+CELERYD_CHDIR="/opt/Myproject/"
+
+# Extra worker arguments
+CELERYD_OPTS="--time-limit=300 --concurrency=8"
+
+# Log and PID paths
+CELERYD_LOG_FILE="/var/log/celery/%n%I.log"
+CELERYD_PID_FILE="/var/run/celery/%n.pid"
+CELERYD_LOG_LEVEL="INFO"
+
+# Run as this user/group (must exist on the system)
+CELERYD_USER="celery"
+CELERYD_GROUP="celery"
+
+# Create log and PID directories if missing
+CELERY_CREATE_DIRS=1
+```
+
+<AccordionGroup>
+  <Accordion title="Available init.d variables">
+    | Variable | Default | Description |
+    |---|---|---|
+    | `CELERY_APP` | — | App instance (`--app` argument). |
+    | `CELERY_BIN` | `celery` | Path to the celery binary. |
+    | `CELERYD_NODES` | — | Space-separated list of worker node names. |
+    | `CELERYD_OPTS` | — | Extra arguments to `celery worker`. |
+    | `CELERYD_CHDIR` | current dir | Directory to change to at startup. |
+    | `CELERYD_PID_FILE` | `/var/run/celery/%n.pid` | PID file path. |
+    | `CELERYD_LOG_FILE` | `/var/log/celery/%n%I.log` | Log file path. |
+    | `CELERYD_LOG_LEVEL` | `INFO` | Logging level. |
+    | `CELERYD_USER` | current user | OS user to run the worker as. |
+    | `CELERYD_GROUP` | current user | OS group to run the worker as. |
+    | `CELERY_CREATE_DIRS` | `0` | Create log/PID directories if missing. |
+  </Accordion>
+
+  <Accordion title="Troubleshooting init.d scripts">
+    If the init script fails, run it with verbose shell tracing:
+
+    ```bash
+    sh -x /etc/init.d/celeryd start
+    ```
+
+    If the worker appears to start ("OK") but exits immediately with no log output, the daemon's standard output is already closed. Use `C_FAKEFORK` to skip the daemonization step and see errors directly:
+
+    ```bash
+    C_FAKEFORK=1 sh -x /etc/init.d/celeryd start
+    ```
+
+    Common causes: insufficient file permissions, syntax errors in configuration or task modules, or attempting to run as root.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Running workers as root (avoid this)
+
+<Warning>
+  Running Celery workers as root is dangerous. Workers execute arbitrary code from task messages. If a message is crafted maliciously (especially with the `pickle` serializer), it runs with root privileges.
+</Warning>
+
+Celery refuses to start as root by default. If you attempt it, the worker will appear to start with "OK" and then exit immediately with no visible errors. To diagnose the root cause, use `C_FAKEFORK`:
+
+```bash
+C_FAKEFORK=1 celery -A proj worker
+```
+
+If you absolutely must run as root (for example, in a minimal container), set `C_FORCE_ROOT`:
+
+```bash
+C_FORCE_ROOT=1 celery -A proj worker
+```
+
+---
+
+## Docker and container deployments
+
+Running Celery in containers requires a few adjustments compared to a traditional systemd deployment:
+
+<Steps>
+  <Step title="Run one process per container">
+    Each container should run a single `celery worker` or `celery beat` command. Use your container orchestrator (Kubernetes, Docker Compose, ECS) to manage multiple worker replicas instead of `celery multi`.
+
+    ```bash
+    # Dockerfile CMD or entrypoint
+    celery -A proj worker --loglevel=info --concurrency=4
+    ```
+  </Step>
+
+  <Step title="Log to stdout">
+    Do not write logs to files inside the container. Let the process log to stdout/stderr so the container runtime collects them:
+
+    ```bash
+    celery -A proj worker --loglevel=info
+    ```
+  </Step>
+
+  <Step title="Handle SIGTERM for graceful shutdown">
+    Container orchestrators send `SIGTERM` when stopping a container. Celery handles `SIGTERM` by finishing the current task before shutting down. Ensure your orchestrator gives containers enough time to finish (set `terminationGracePeriodSeconds` in Kubernetes, or `stop_grace_period` in Docker Compose) to match your longest expected task runtime.
+  </Step>
+
+  <Step title="Do not run as root in containers">
+    Create a dedicated user in your Dockerfile:
+
+    ```dockerfile
+    FROM python:3.12-slim
+    RUN useradd --create-home celery
+    USER celery
+    WORKDIR /home/celery
+    COPY --chown=celery . .
+    RUN pip install --no-cache-dir -r requirements.txt
+    CMD ["celery", "-A", "proj", "worker", "--loglevel=info"]
+    ```
+  </Step>
+</Steps>

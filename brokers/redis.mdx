@@ -1,0 +1,232 @@
+---
+title: 'Redis Broker and Result Backend Configuration Guide'
+description: 'Use Redis as a Celery broker and result backend with Sentinel for high availability, TLS encryption, connection pooling, and visibility timeout tuning.'
+---
+
+Redis is the most popular alternative to RabbitMQ for Celery, and it serves double duty: you can use it as both the message broker and the result backend with a single dependency. Its simplicity makes it an excellent choice for development environments and smaller production deployments, while Redis Sentinel and Redis Cluster provide the high-availability and scalability options you need at scale.
+
+## Installation
+
+Install Celery with the Redis extras, which pulls in the `redis` Python library:
+
+```bash
+pip install -U "celery[redis]"
+```
+
+## Broker configuration
+
+Point `broker_url` at your Redis instance:
+
+```python celeryconfig.py
+broker_url = 'redis://localhost:6379/0'
+```
+
+The full URL format is:
+
+```text
+redis://:password@hostname:port/db_number
+```
+
+All fields after the scheme are optional and default to `localhost`, port `6379`, database `0`.
+
+<Tabs>
+  <Tab title="Standard TCP">
+    ```python celeryconfig.py
+    broker_url = 'redis://localhost:6379/0'
+    ```
+  </Tab>
+  <Tab title="Password protected">
+    ```python celeryconfig.py
+    broker_url = 'redis://:mypassword@localhost:6379/0'
+    ```
+  </Tab>
+  <Tab title="Unix socket">
+    ```python celeryconfig.py
+    broker_url = 'redis+socket:///path/to/redis.sock'
+    ```
+
+    To specify a database number with a Unix socket, use the `virtual_host` query parameter:
+
+    ```python celeryconfig.py
+    broker_url = 'redis+socket:///path/to/redis.sock?virtual_host=1'
+    ```
+  </Tab>
+  <Tab title="Credential provider">
+    ```python celeryconfig.py
+    broker_url = 'redis://@hostname:6379/0?credential_provider=mymodule.myfile.MyProviderClass'
+    ```
+  </Tab>
+</Tabs>
+
+## Result backend configuration
+
+To store task state and return values in Redis, set `result_backend`:
+
+```python celeryconfig.py
+result_backend = 'redis://localhost:6379/0'
+```
+
+You can use the same Redis instance for both the broker and the result backend, or separate instances for isolation.
+
+### Redis over TLS
+
+Use the `rediss://` scheme (double `s`) for encrypted connections:
+
+```python celeryconfig.py
+result_backend = 'rediss://username:password@host:6380/0?ssl_cert_reqs=required'
+```
+
+You can also pass TLS parameters as query string arguments (paths must be URL-encoded):
+
+```python celeryconfig.py
+result_backend = (
+    'rediss://:password@host:6380/0?'
+    'ssl_cert_reqs=required'
+    '&ssl_ca_certs=%2Fvar%2Fssl%2Fmyca.pem'
+    '&ssl_certfile=%2Fvar%2Fssl%2Fredis-server-cert.pem'
+    '&ssl_keyfile=%2Fvar%2Fssl%2Fprivate%2Fworker-key.pem'
+)
+```
+
+The `ssl_cert_reqs` value must be one of `required`, `optional`, or `none`.
+
+## High availability with Redis Sentinel
+
+Redis Sentinel provides automatic failover without cluster sharding. Connect to multiple Sentinel nodes by separating them with semicolons:
+
+```python celeryconfig.py
+broker_url = (
+    'sentinel://localhost:26379;'
+    'sentinel://localhost:26380;'
+    'sentinel://localhost:26381'
+)
+broker_transport_options = {'master_name': 'cluster1'}
+```
+
+To pass a password to the Sentinel daemon itself (separate from the Redis password):
+
+```python celeryconfig.py
+broker_transport_options = {
+    'master_name': 'cluster1',
+    'sentinel_kwargs': {'password': 'sentinel-password'},
+}
+```
+
+For the result backend with Sentinel, specify `master_name` in `result_backend_transport_options`:
+
+```python celeryconfig.py
+result_backend = 'sentinel://localhost:26379;sentinel://localhost:26380'
+result_backend_transport_options = {'master_name': 'mymaster'}
+```
+
+## Key configuration options
+
+### Visibility timeout
+
+The visibility timeout controls how long a worker has to acknowledge a task before it is redelivered to another worker. The default is 1 hour.
+
+```python celeryconfig.py
+broker_transport_options = {'visibility_timeout': 3600}  # 1 hour
+```
+
+<Warning>
+  If you use ETA, countdown, or retry tasks with delays longer than the visibility timeout, the task will be redelivered and executed again — creating an execution loop. Set the visibility timeout to at least as long as your longest planned ETA delay.
+
+  When tuning visibility timeout, set all three options consistently:
+
+  ```python celeryconfig.py
+  broker_transport_options = {'visibility_timeout': 43200}
+  result_backend_transport_options = {'visibility_timeout': 43200}
+  visibility_timeout = 43200
+  ```
+
+  If multiple applications share the same broker with different visibility timeout settings, the **shortest** value will be used — including the default if a setting is omitted.
+</Warning>
+
+### Result backend transport options
+
+```python celeryconfig.py
+result_backend_transport_options = {
+    # Shared key prefix for all result keys (useful in multi-tenant Redis)
+    'global_keyprefix': 'my_app_',
+
+    # Retry policy for result backend connection failures
+    'retry_policy': {
+        'timeout': 5.0,
+    },
+
+    # Preserve group result ordering (default True in Celery 5.0+)
+    'result_chord_ordered': True,
+
+    # Custom exception classes to treat as connection errors
+    'additional_connection_errors': (
+        'my_redis_proxy.CustomConnectionError',
+    ),
+}
+```
+
+### Socket and connection pool settings
+
+These settings apply to the Redis **result backend**:
+
+| Setting | Default | Description |
+|---|---|---|
+| `redis_max_connections` | No limit | Maximum connections in the result backend pool. |
+| `redis_socket_connect_timeout` | `None` | Seconds to wait when establishing a connection. |
+| `redis_socket_timeout` | `120.0` | Seconds for read/write operations. |
+| `redis_retry_on_timeout` | `False` | Retry read/write on `TimeoutError`. Do not use with Unix sockets. |
+
+```python celeryconfig.py
+redis_max_connections = 20
+redis_socket_connect_timeout = 5.0
+redis_socket_timeout = 30.0
+redis_retry_on_timeout = True
+```
+
+### Soft shutdown
+
+When a worker shuts down, it attempts to re-queue any unacknowledged tasks. With a high visibility timeout, forceful shutdown can leave tasks stuck until the timeout expires. The soft shutdown adds a warm-shutdown phase to improve re-queuing reliability:
+
+```python celeryconfig.py
+worker_soft_shutdown_timeout = 10.0  # seconds
+```
+
+During this window, the worker finishes running tasks, then initiates a cold shutdown.
+
+## Serverless Redis options
+
+<CardGroup cols={2}>
+  <Card title="Upstash" icon="cloud" href="https://upstash.com">
+    Serverless Redis with per-request pricing. Works as a drop-in replacement for self-hosted Redis. Celery integrates without code changes.
+  </Card>
+  <Card title="Dragonfly" icon="database" href="https://www.dragonflydb.io">
+    Redis-compatible in-memory store optimized for modern multi-core hardware. Drop-in replacement with higher throughput per instance.
+  </Card>
+</CardGroup>
+
+## Caveats
+
+<AccordionGroup>
+  <Accordion title="Key eviction">
+    Redis may evict keys under memory pressure. If you see:
+
+    ```text
+    InconsistencyError: Probably the key ('_kombu.binding.celery') has been
+    removed from the Redis database.
+    ```
+
+    Configure your Redis server to prevent eviction of broker keys:
+
+    ```text
+    maxmemory-policy noeviction
+    ```
+
+    Or use `allkeys-lru` if you need eviction, and accept that some broker metadata may be lost.
+  </Accordion>
+  <Accordion title="Group result ordering">
+    Celery 5.0+ returns group results in task-definition order by default (`result_chord_ordered = True`). If you are mixing workers running Celery 4.4.6 or earlier with newer workers, align the `result_chord_ordered` setting across all workers to avoid ordering inconsistencies. Changing this setting while results are in-flight will cause breakage.
+  </Accordion>
+  <Accordion title="Redis is not a database">
+    Redis is optimized for low-latency in-memory storage, not durable long-term persistence. For scheduling tasks far into the future, use a database-backed periodic task scheduler (e.g., `django-celery-beat`) rather than very long ETA delays with Redis as the broker.
+  </Accordion>
+</AccordionGroup>

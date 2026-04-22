@@ -1,0 +1,227 @@
+---
+title: "Securing Your Celery Installation"
+description: "Protect your workers and broker with message signing, SSL/TLS, safe serializers, and network controls to prevent unauthorized task execution."
+---
+
+Celery should be treated as an unsafe component by default. Workers execute arbitrary code delivered through the broker, and by default they trust that the messages they receive have not been tampered with. A malicious or misconfigured message can run code with the same privileges as the worker process itself. This guide describes the concrete steps you should take to harden a production deployment.
+
+## Areas of concern
+
+<CardGroup cols={3}>
+  <Card title="Broker" icon="server">
+    The broker is the most critical attack surface. If an attacker can publish messages to the broker, they can execute arbitrary code in your workers. Restrict broker access with firewalls and access controls.
+  </Card>
+
+  <Card title="Serializer" icon="file-code">
+    The `pickle` serializer can deserialize arbitrary Python objects and is inherently unsafe when used with untrusted input. Use `json` or `msgpack` and restrict accepted content types.
+  </Card>
+
+  <Card title="Worker process" icon="microchip">
+    Tasks run with the same OS-level privileges as the worker. Never run workers as root. Consider sandboxing (chroot, containers, VMs) for tasks that handle untrusted data.
+  </Card>
+</CardGroup>
+
+---
+
+## Serializer security
+
+### Avoid pickle with untrusted content
+
+The `pickle` serializer is convenient — it can serialize almost any Python object — but it is inherently unsafe. A crafted pickle payload can execute arbitrary code during deserialization. Do not use `pickle` when any part of the message pipeline is untrusted.
+
+Since Celery 4.0, the default serializer is `json`. Keep it.
+
+### Restricting accepted content types
+
+Use `accept_content` to whitelist the serialization formats your workers will accept. Any message arriving with a different content type is rejected before deserialization:
+
+```python
+# Only accept JSON
+app.conf.accept_content = ['json']
+
+# Equivalent using the MIME type directly
+app.conf.accept_content = ['application/json']
+```
+
+### Recommended serializers
+
+<Tabs>
+  <Tab title="JSON (default)">
+    ```python
+    app.conf.task_serializer = 'json'
+    app.conf.result_serializer = 'json'
+    app.conf.accept_content = ['json']
+    ```
+    Safe, human-readable, and broadly compatible. Limited to JSON-native types (strings, numbers, lists, dicts). Use this unless you have a specific reason not to.
+  </Tab>
+
+  <Tab title="msgpack">
+    ```python
+    pip install celery[msgpack]
+    ```
+
+    ```python
+    app.conf.task_serializer = 'msgpack'
+    app.conf.result_serializer = 'msgpack'
+    app.conf.accept_content = ['application/x-msgpack']
+    ```
+    Faster and more compact than JSON. Supports more types. Safe — does not execute code on deserialization.
+  </Tab>
+
+  <Tab title="pickle (unsafe)">
+    ```python
+    # Only use pickle in fully trusted, closed environments
+    app.conf.task_serializer = 'pickle'
+    app.conf.accept_content = ['pickle']
+    ```
+
+    <Warning>
+      The `pickle` format can execute arbitrary Python code during deserialization. Never use it when the broker is reachable by untrusted parties or when tasks are submitted by external systems.
+    </Warning>
+  </Tab>
+</Tabs>
+
+---
+
+## Message signing
+
+Celery supports public-key message signing through the `auth` serializer. Messages are signed with the sender's private key and verified by the worker using the corresponding public certificate. This guarantees that messages originate from a trusted source, even if the broker itself is compromised.
+
+<Note>
+  The `auth` serializer authenticates messages but does not encrypt them. Use SSL/TLS on the broker connection (see below) if you also need confidentiality.
+</Note>
+
+### How it works
+
+1. The sending client signs the message with its private key.
+2. The receiving worker verifies the signature against the sender's public certificate.
+3. The worker looks up certificates from a directory specified by `security_cert_store`.
+
+Certificates should ideally be signed by an official Certificate Authority. Self-signed certificates work but require you to distribute the CA certificate to all workers.
+
+### Setup
+
+<Steps>
+  <Step title="Install the cryptography dependency">
+    ```bash
+    pip install celery[auth]
+    # or directly:
+    pip install cryptography
+    ```
+  </Step>
+
+  <Step title="Generate or obtain certificates">
+    Place your private key and certificate files in a secure location, for example `/etc/ssl/private/` and `/etc/ssl/certs/`.
+
+    ```bash
+    # Example: generate a self-signed certificate (development only)
+    openssl req -x509 -newkey rsa:4096 -keyout worker.key \
+        -out worker.pem -days 365 -nodes
+    ```
+  </Step>
+
+  <Step title="Configure the auth serializer">
+    ```python
+    app = Celery()
+    app.conf.update(
+        security_key='/etc/ssl/private/worker.key',
+        security_certificate='/etc/ssl/certs/worker.pem',
+        security_cert_store='/etc/ssl/certs/*.pem',
+        security_digest='sha256',
+        task_serializer='auth',
+        event_serializer='auth',
+        accept_content=['auth'],
+    )
+    app.setup_security()
+    ```
+
+    Calling `app.setup_security()` also disables all insecure serializers so the worker will not accept messages with untrusted content types.
+  </Step>
+</Steps>
+
+### Configuration reference
+
+| Setting | Description |
+|---|---|
+| `security_key` | Absolute path to the worker's private key file. |
+| `security_certificate` | Absolute path to the worker's public certificate file. |
+| `security_cert_store` | Glob pattern pointing to all trusted certificates (e.g., `/etc/ssl/certs/*.pem`). |
+| `security_digest` | Hashing algorithm for signatures. Use `sha256` or stronger. |
+| `security_key_password` | Password for an encrypted private key, if applicable. |
+| `task_serializer` | Set to `'auth'` to sign task messages. |
+| `event_serializer` | Set to `'auth'` to sign event messages. |
+| `accept_content` | Set to `['auth']` to reject unsigned messages. |
+
+<Warning>
+  Use absolute paths for all certificate and key files. Relative paths are not prohibited but can cause unexpected behavior depending on the working directory at startup.
+</Warning>
+
+---
+
+## SSL/TLS broker connections
+
+If your broker supports SSL/TLS, enable it using `broker_use_ssl`. This encrypts traffic between workers and the broker.
+
+```python
+import ssl
+
+app.conf.broker_use_ssl = {
+    'keyfile': '/var/ssl/private/worker-key.pem',
+    'certfile': '/var/ssl/amqp-server-cert.pem',
+    'ca_certs': '/var/ssl/myca.pem',
+    'cert_reqs': ssl.CERT_REQUIRED,
+}
+```
+
+For RabbitMQ, you can also enable fine-grained access control through vhosts and user permissions. See the [RabbitMQ access control documentation](http://www.rabbitmq.com/access-control.html) for details.
+
+---
+
+## Network-level broker protection
+
+SSL/TLS and message signing complement but do not replace network controls.
+
+<Steps>
+  <Step title="Firewall the broker port">
+    Allow connections to the broker (AMQP port 5672, Redis port 6379) only from known worker and producer hosts. Deny all other inbound connections.
+  </Step>
+
+  <Step title="Use broker authentication">
+    Create dedicated broker users with minimal permissions. On RabbitMQ, assign each application its own vhost and restrict read/write/configure permissions.
+  </Step>
+
+  <Step title="Restrict worker outbound traffic">
+    If workers are on an internal network, add outbound firewall rules. Tasks execute with the same network access as the host machine.
+  </Step>
+
+  <Step title="Monitor firewall state">
+    Firewall misconfiguration — or temporarily disabling it during maintenance — is a common real-world failure mode. Include firewall state monitoring in your alerting.
+  </Step>
+</Steps>
+
+---
+
+## Worker process isolation
+
+Tasks run with the same OS privileges as the worker process.
+
+- **Never run workers as root.** Celery refuses to start as root by default. If you see workers appear to start with "OK" then exit immediately, check whether the process is running as root without the `C_FORCE_ROOT` environment variable set.
+- Use a dedicated, unprivileged OS user (e.g., `celery`) with access restricted to only what tasks need.
+- For tasks that process untrusted content, consider additional isolation: chroot, FreeBSD jails, containers, or VMs.
+- Tasks using the default `prefork` pool share memory across processes due to `fork()`. Be aware that sensitive data in the parent process can be accessible in child processes.
+
+---
+
+## Intrusion detection
+
+Detecting a compromise early limits the damage.
+
+<AccordionGroup>
+  <Accordion title="Centralized logging">
+    Route Celery logs to a centralized syslog server (`syslog-ng` or `rsyslog`). Celery's logging module has built-in syslog support. Restrict write access to the log server so that compromised workers cannot tamper with the evidence.
+  </Accordion>
+
+  <Accordion title="File integrity monitoring">
+    Use a tool like [OSSEC](http://www.ossec.net/), [Samhain](http://la-samhna.de/samhain/index.html), or [AIDE](http://aide.sourceforge.net/) to maintain cryptographic hashes of critical files. Alerts fire when configuration files, password files, or binaries change unexpectedly.
+  </Accordion>
+</AccordionGroup>

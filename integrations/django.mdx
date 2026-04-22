@@ -1,0 +1,321 @@
+---
+title: "Using Celery with Django: Complete Setup Guide"
+description: "Integrate Celery into any Django project with first-class support. Configure brokers, result backends, shared tasks, and periodic task scheduling."
+---
+
+Celery has supported Django out of the box since version 3.1 — no separate adapter library required. You configure Celery directly from `settings.py`, discover tasks automatically from your installed apps, and run workers using the same `celery` CLI you use everywhere else. This guide walks you through a complete production-ready setup.
+
+<Note>
+  Celery 5.5.x supports Django 2.2 LTS and newer. Use Celery 5.2.x for Django versions older than 2.2, or Celery 4.4.x for Django older than 1.11.
+</Note>
+
+## Project layout
+
+This guide uses the standard Django project structure:
+
+```
+proj/
+├── manage.py
+└── proj/
+    ├── __init__.py
+    ├── celery.py
+    ├── settings.py
+    └── urls.py
+```
+
+## Setup
+
+<Steps>
+  <Step title="Install Celery">
+    Install Celery with your chosen broker transport. For RabbitMQ:
+
+    ```bash
+    pip install celery
+    ```
+
+    For Redis as both broker and result backend:
+
+    ```bash
+    pip install "celery[redis]"
+    ```
+  </Step>
+
+  <Step title="Create proj/celery.py">
+    Create a `celery.py` module inside your project package. This file defines the Celery application instance:
+
+    ```python proj/celery.py
+    import os
+
+    from celery import Celery
+
+    # Set the default Django settings module for the 'celery' program.
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')
+
+    app = Celery('proj')
+
+    # Using a string here means the worker doesn't have to serialize
+    # the configuration object to child processes.
+    # - namespace='CELERY' means all celery-related configuration keys
+    #   should have a `CELERY_` prefix.
+    app.config_from_object('django.conf:settings', namespace='CELERY')
+
+    # Load task modules from all registered Django apps.
+    app.autodiscover_tasks()
+
+
+    @app.task(bind=True, ignore_result=True)
+    def debug_task(self):
+        print(f'Request: {self.request!r}')
+    ```
+
+    The `namespace='CELERY'` argument tells Celery to read only settings that start with `CELERY_`. This prevents naming collisions with other Django settings. For example, `broker_url` becomes `CELERY_BROKER_URL` in `settings.py`.
+
+    `app.autodiscover_tasks()` scans every app in `INSTALLED_APPS` for a `tasks.py` module, so you never have to manually add imports.
+  </Step>
+
+  <Step title="Update proj/__init__.py">
+    Import the Celery app in your project's `__init__.py` so it is loaded when Django starts. This ensures the `@shared_task` decorator uses the correct app instance:
+
+    ```python proj/__init__.py
+    # This will make sure the app is always imported when
+    # Django starts so that shared_task will use this app.
+    from .celery import app as celery_app
+
+    __all__ = ('celery_app',)
+    ```
+  </Step>
+
+  <Step title="Configure settings.py">
+    Add Celery settings to your Django `settings.py`. Because you set `namespace='CELERY'`, every Celery option must be prefixed with `CELERY_`:
+
+    ```python settings.py
+    # Celery settings
+    CELERY_BROKER_URL = 'amqp://guest:guest@localhost'
+
+    CELERY_ACCEPT_CONTENT = ['json']
+    CELERY_TASK_SERIALIZER = 'json'
+    CELERY_RESULT_BACKEND = 'db+sqlite:///results.sqlite'
+
+    # Optional: track when tasks start, enforce a time limit
+    CELERY_TASK_TRACK_STARTED = True
+    CELERY_TASK_TIME_LIMIT = 30 * 60
+    CELERY_TIMEZONE = 'UTC'
+    ```
+
+    <Tip>
+      Pass the settings module as a string (`'django.conf:settings'`) rather than the object itself. Workers serialize this string to child processes, which is simpler and avoids import-time issues.
+    </Tip>
+  </Step>
+
+  <Step title="Write tasks with @shared_task">
+    Tasks in reusable apps should use `@shared_task` instead of `@app.task`. This avoids importing your project-specific `app` instance into a generic app:
+
+    ```python demoapp/tasks.py
+    from demoapp.models import Widget
+
+    from celery import shared_task
+
+
+    @shared_task
+    def add(x, y):
+        return x + y
+
+
+    @shared_task
+    def mul(x, y):
+        return x * y
+
+
+    @shared_task
+    def xsum(numbers):
+        return sum(numbers)
+
+
+    @shared_task
+    def count_widgets():
+        return Widget.objects.count()
+
+
+    @shared_task
+    def rename_widget(widget_id, name):
+        w = Widget.objects.get(id=widget_id)
+        w.name = name
+        w.save()
+
+
+    @shared_task(
+        bind=True,
+        autoretry_for=(Exception,),
+        retry_backoff=5,
+        retry_jitter=False,
+        retry_kwargs={'max_retries': 3},
+    )
+    def error_backoff_test(self):
+        raise Exception('Test error')
+    ```
+  </Step>
+
+  <Step title="Start the worker">
+    Run a worker process, pointing it at your project:
+
+    ```bash
+    celery -A proj worker -l INFO
+    ```
+
+    For production deployments, run the worker as a daemon. See the [daemonizing guide](/guide/daemonizing) for systemd and supervisord examples.
+  </Step>
+</Steps>
+
+## Triggering tasks safely after database transactions
+
+A common pitfall is dispatching a task before Django has committed the current database transaction. The worker may start executing before the data it needs is visible:
+
+```python views.py
+# Unsafe: task may run before the User row is committed
+def create_user(request):
+    user = User.objects.create(username=request.POST['username'])
+    send_welcome_email.delay(user.pk)
+    return HttpResponse('User created')
+```
+
+Use Django's `on_commit` hook to delay dispatch until after the transaction commits:
+
+```python views.py
+from django.db import transaction
+
+def create_user(request):
+    user = User.objects.create(username=request.POST['username'])
+    transaction.on_commit(lambda: send_welcome_email.delay(user.pk))
+    return HttpResponse('User created')
+```
+
+Since Celery 5.4, the `DjangoTask` base class (used automatically when you follow the setup above) provides a `delay_on_commit` shortcut:
+
+```python views.py
+def create_user(request):
+    user = User.objects.create(username=request.POST['username'])
+    send_welcome_email.delay_on_commit(user.pk)
+    return HttpResponse('User created')
+```
+
+<Warning>
+  `delay_on_commit` does not return a task ID because the task is not sent until the transaction completes. If you need the task ID immediately, use the standard `delay()` method instead.
+</Warning>
+
+## Result backends
+
+### Django ORM backend (django-celery-results)
+
+Store task results directly in your Django database using the `django-celery-results` package:
+
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    pip install django-celery-results
+    ```
+  </Step>
+
+  <Step title="Add to INSTALLED_APPS">
+    ```python settings.py
+    INSTALLED_APPS = [
+        # ...
+        'django_celery_results',
+    ]
+    ```
+
+    <Note>
+      The module name uses underscores (`django_celery_results`), not dashes.
+    </Note>
+  </Step>
+
+  <Step title="Run migrations">
+    ```bash
+    python manage.py migrate django_celery_results
+    ```
+  </Step>
+
+  <Step title="Set the result backend">
+    ```python settings.py
+    CELERY_RESULT_BACKEND = 'django-db'
+    ```
+
+    To use Django's cache framework as the backend instead:
+
+    ```python settings.py
+    CELERY_RESULT_BACKEND = 'django-cache'
+    CELERY_CACHE_BACKEND = 'default'
+
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+            'LOCATION': 'my_cache_table',
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## Periodic tasks with django-celery-beat
+
+`django-celery-beat` stores periodic task schedules in your Django database and exposes them through Django Admin, letting you add, edit, and disable scheduled tasks at runtime without redeploying.
+
+```bash
+pip install django-celery-beat
+```
+
+```python settings.py
+INSTALLED_APPS = [
+    # ...
+    'django_celery_beat',
+]
+```
+
+```bash
+python manage.py migrate django_celery_beat
+```
+
+Start the beat scheduler using the database scheduler class:
+
+```bash
+celery -A proj beat -l INFO --scheduler django_celery_beat.schedulers:DatabaseScheduler
+```
+
+## Django connection pooling (Django 5.1+)
+
+Django 5.1 introduced built-in database connection pooling. When you enable it in your `DATABASES` settings, Celery automatically closes pool connections in worker child processes on startup — sharing connections across forked processes is not safe.
+
+No additional configuration is needed on the Celery side. Celery calls `close_pool` on the database backend during `worker_process_init`.
+
+## Auto-discovery layout
+
+With `app.autodiscover_tasks()`, Celery finds tasks by looking for a `tasks.py` file in each installed app:
+
+```
+myproject/
+├── app1/
+│   ├── models.py
+│   └── tasks.py      ← discovered automatically
+├── app2/
+│   ├── models.py
+│   └── tasks.py      ← discovered automatically
+└── proj/
+    ├── celery.py
+    └── settings.py
+```
+
+You do not need to add individual task modules to `CELERY_IMPORTS`.
+
+<CardGroup cols={2}>
+  <Card title="Periodic tasks" icon="clock" href="/guide/periodic-tasks">
+    Schedule recurring tasks with Celery Beat and django-celery-beat.
+  </Card>
+  <Card title="Signals" icon="bell" href="/integrations/signals">
+    Hook into task lifecycle events to add logging, metrics, and cleanup.
+  </Card>
+  <Card title="Testing" icon="flask-conical" href="/integrations/testing">
+    Write unit and integration tests for Celery tasks with pytest.
+  </Card>
+  <Card title="Workers" icon="server" href="/guide/workers">
+    Configure concurrency, prefetch, and pool settings for production workers.
+  </Card>
+</CardGroup>

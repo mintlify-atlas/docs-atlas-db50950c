@@ -1,0 +1,289 @@
+---
+title: "Optimizing Celery Worker Performance"
+description: "Tune prefetch multiplier, acknowledgment mode, concurrency, time limits, memory usage, and transient queues to match your workload's performance profile."
+---
+
+Celery's default configuration makes reasonable compromises that work for most workloads, but no single configuration is optimal for every case. Before tuning, consider the fundamental constraint: if a task takes 10 minutes and 10 new tasks arrive every minute, the queue grows without bound. Monitoring queue lengths is the most important operational practice — optimization only helps when workers can keep up.
+
+## Prefetch limits
+
+"Prefetch" is an AMQP term for the number of messages a worker reserves from the broker before it has finished processing prior messages. The default prefetch count equals `worker_prefetch_multiplier` multiplied by the number of concurrency slots (processes, threads, or green-threads).
+
+### Choosing the right multiplier
+
+<Tabs>
+  <Tab title="Long-running tasks">
+    Set the multiplier to `1` so each worker process reserves at most one extra task at a time. This prevents a single slow worker from hoarding many tasks that other workers could process immediately.
+
+    ```python
+    app.conf.worker_prefetch_multiplier = 1
+    ```
+  </Tab>
+
+  <Tab title="Short, fast tasks">
+    Keep a higher multiplier (50–150) so messages are already in memory when a worker process finishes. This reduces round-trip latency to the broker and increases throughput.
+
+    ```python
+    app.conf.worker_prefetch_multiplier = 64  # tune by experiment
+    ```
+  </Tab>
+
+  <Tab title="Mixed workloads">
+    Route long-running and short-running tasks to separate worker pools, each tuned independently. See the [routing guide](/guide/routing) for how to direct tasks to named queues.
+  </Tab>
+</Tabs>
+
+<Tip>
+  For mixed workloads where you cannot separate queues, setting `worker_prefetch_multiplier = 1` is usually the safest starting point. It reduces responsiveness for fast tasks but prevents head-of-line blocking from slow ones.
+</Tip>
+
+---
+
+## Late acknowledgment and idempotency
+
+By default, Celery acknowledges a task message immediately when the worker receives it (early acknowledgment). If the worker crashes while executing the task, the message is already gone from the broker and the task is lost.
+
+With **late acknowledgment** (`task_acks_late = True`), the message is acknowledged only after the task completes. If the worker crashes, the broker redelivers the message to another worker.
+
+```python
+app.conf.task_acks_late = True
+app.conf.worker_prefetch_multiplier = 1
+```
+
+<Warning>
+  Late acknowledgment means a task may execute more than once (on crash + redeliver). Your tasks must be **idempotent** — running the same task twice must produce the same result without harmful side effects.
+</Warning>
+
+<Note>
+  Celery considers a Python exception a normal outcome and will still acknowledge the message. Late acknowledgment only provides safety against crashes that bypass Python's exception system — power failure, memory corruption, fatal signals, and similar failures.
+</Note>
+
+### Disabling broker prefetch entirely (Redis only)
+
+If your tasks cannot be made idempotent but you still want to prevent tasks from waiting behind long-running ones, you can disable prefetching entirely. With this setting, a worker fetches a new message only when a concurrency slot is free:
+
+```python
+app.conf.worker_disable_prefetch = True
+```
+
+Or from the command line:
+
+```bash
+celery -A proj worker --disable-prefetch
+```
+
+<Note>
+  `worker_disable_prefetch` is currently only supported when using Redis as the broker.
+</Note>
+
+---
+
+## Concurrency
+
+Concurrency controls how many tasks a worker can execute in parallel. Set it with the `-c` flag at startup:
+
+```bash
+celery -A proj worker --concurrency=8
+```
+
+Or in configuration:
+
+```python
+app.conf.worker_concurrency = 8
+```
+
+A good starting point is the number of CPU cores on the machine for CPU-bound tasks, or a higher number (2–4× cores) for I/O-bound tasks. Benchmark your specific workload to find the optimal value.
+
+---
+
+## Time limits
+
+Time limits protect your cluster from tasks that hang indefinitely.
+
+| Setting | Behavior |
+|---|---|
+| `task_time_limit` | Hard limit in seconds. The worker kills the task process when exceeded. |
+| `task_soft_time_limit` | Soft limit in seconds. Raises `SoftTimeLimitExceeded` inside the task, giving it a chance to clean up before the hard limit fires. |
+
+```python
+app.conf.task_time_limit = 300       # 5 minutes hard limit
+app.conf.task_soft_time_limit = 240  # 4 minutes soft limit
+```
+
+You can also set time limits per-task:
+
+```python
+@app.task(time_limit=300, soft_time_limit=240)
+def process_video(url):
+    ...
+```
+
+Or at call time via the control command:
+
+```bash
+celery -A proj control time_limit myapp.tasks.process_video 300 240
+```
+
+---
+
+## Rate limiting
+
+Rate limiting controls how many times a task type can be called per time unit across a worker. The format is `number/unit` where unit is `s`, `m`, or `h`.
+
+```python
+@app.task(rate_limit='10/m')
+def send_email(recipient, subject, body):
+    ...
+```
+
+Change the rate limit at runtime without restarting workers:
+
+```bash
+celery -A proj control rate_limit myapp.tasks.send_email 10/m
+```
+
+---
+
+## Memory management
+
+Python processes have a "high watermark" for memory — a child process that allocates a large amount of memory during a task will not return that memory to the OS until the process exits. A single memory-intensive task can permanently inflate a worker child process's memory footprint.
+
+### Limiting tasks per child
+
+Restart child processes after a fixed number of tasks to reclaim memory:
+
+```python
+app.conf.worker_max_tasks_per_child = 100
+```
+
+### Limiting memory per child
+
+Restart child processes when they exceed a memory threshold (in kilobytes):
+
+```python
+app.conf.worker_max_memory_per_child = 200000  # 200 MB
+```
+
+<Warning>
+  Setting these values too low causes workers to spend more time restarting processes than executing tasks. For example, `worker_max_tasks_per_child = 1` with a 1-second startup time limits throughput to 60 tasks per minute even if each task completes instantly.
+</Warning>
+
+### Diagnosing memory issues
+
+First, check whether the Celery master process memory is growing. The master should not grow significantly after startup. If it does, this may be a Celery bug.
+
+If only child processes are growing, the issue is in your task code. Look for:
+- In-memory caches that are never evicted
+- Large data structures that persist between tasks
+- Unclosed file handles or database connections
+
+---
+
+## Broker connection pooling
+
+Connection pooling is enabled by default since Celery 2.5. Tune the pool size to match your concurrency:
+
+```python
+app.conf.broker_pool_limit = 10
+```
+
+Set this to roughly the number of active threads or green-threads using broker connections. Setting it too low causes connection contention under load.
+
+---
+
+## Transient queues
+
+Queues are durable by default — messages survive a broker restart. If losing tasks on a broker restart is acceptable for a given task type, use transient queues to skip disk writes:
+
+```python
+from kombu import Exchange, Queue
+
+app.conf.task_queues = (
+    Queue('celery', routing_key='celery'),
+    Queue('transient', Exchange('transient', delivery_mode=1),
+          routing_key='transient', durable=False),
+)
+```
+
+Or specify it in `task_routes`:
+
+```python
+app.conf.task_routes = {
+    'proj.tasks.add': {'queue': 'celery', 'delivery_mode': 'transient'}
+}
+```
+
+Send a task to the transient queue:
+
+```python
+task.apply_async(args, queue='transient')
+```
+
+`delivery_mode=1` means messages are never written to disk. `delivery_mode=2` (the default) allows disk persistence.
+
+---
+
+## Choosing a worker pool
+
+<AccordionGroup>
+  <Accordion title="prefork (default)">
+    Uses `multiprocessing.Pool`. Best for CPU-bound tasks. Each child process runs in full isolation.
+
+    ```bash
+    celery -A proj worker --pool=prefork --concurrency=4
+    ```
+  </Accordion>
+
+  <Accordion title="eventlet / gevent">
+    Uses cooperative green-threads. Best for I/O-bound tasks (HTTP requests, database queries). Can run thousands of concurrent "tasks" with a small memory footprint.
+
+    ```bash
+    pip install eventlet
+    celery -A proj worker --pool=eventlet --concurrency=500
+    ```
+  </Accordion>
+
+  <Accordion title="solo (debugging)">
+    Runs tasks synchronously in the main process — no child processes. Use this when debugging with a debugger that doesn't work well across process boundaries. Never use in production.
+
+    ```bash
+    celery -A proj worker --pool=solo
+    ```
+  </Accordion>
+
+  <Accordion title="threads">
+    Uses Python threads. Subject to the GIL for CPU-bound work, but useful for I/O-bound tasks when you need shared memory between workers.
+
+    ```bash
+    celery -A proj worker --pool=threads --concurrency=8
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Configuration summary
+
+```python
+# celeryconfig.py — performance-tuned example for long-running tasks
+
+# Prefetch: reserve only one task per worker process at a time
+worker_prefetch_multiplier = 1
+
+# Late ack: redeliver on crash (tasks must be idempotent)
+task_acks_late = True
+
+# Time limits
+task_time_limit = 300
+task_soft_time_limit = 240
+
+# Memory management
+worker_max_tasks_per_child = 100
+worker_max_memory_per_child = 200000  # KB
+
+# Connection pool
+broker_pool_limit = 10
+
+# Expire results after 24 hours to avoid unbounded result store growth
+result_expires = 86400
+```

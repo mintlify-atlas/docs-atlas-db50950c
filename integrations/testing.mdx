@@ -1,0 +1,356 @@
+---
+title: "Testing Celery Tasks: Unit Tests and pytest Fixtures"
+description: "Test Celery tasks reliably using mocking for unit tests and the celery.contrib.pytest plugin for integration tests with embedded workers."
+---
+
+Testing distributed tasks requires a different mindset than testing ordinary functions. Because a Celery task involves a broker, serialization, worker processes, and a result backend, you need to decide early what exactly you want to test — the task's business logic in isolation, or its full execution path through a real worker. This guide covers both approaches using the tools Celery ships with.
+
+## Two modes of testing
+
+<CardGroup cols={2}>
+  <Card title="Unit tests" icon="microscope">
+    Mock the task and its dependencies. Fast, deterministic, no broker required. Best for testing business logic.
+  </Card>
+  <Card title="Integration tests" icon="network">
+    Use a real embedded worker via `celery.contrib.pytest`. Tests the full execution path including serialization and result retrieval.
+  </Card>
+</CardGroup>
+
+## Unit tests with mocking
+
+The recommended approach for unit-testing a Celery task is to test its underlying logic directly, mocking out external dependencies. Treat a Celery task like a web view: it should delegate real work to standalone functions you can test independently.
+
+Consider this task:
+
+```python proj/tasks.py
+from decimal import Decimal
+
+from proj.models import Product
+
+from celery import shared_task
+
+
+@app.task(bind=True)
+def send_order(self, product_pk, quantity, price):
+    price = Decimal(price)  # JSON serializes Decimal to string
+
+    # models are passed by id, not serialized
+    product = Product.objects.get(product_pk)
+
+    try:
+        product.order(quantity, price)
+    except OperationalError as exc:
+        raise self.retry(exc=exc)
+```
+
+You can test the success and failure paths by patching the dependencies:
+
+```python tests/test_tasks.py
+from decimal import Decimal
+
+from unittest.mock import patch
+
+from pytest import raises
+
+from celery.exceptions import Retry
+
+from proj.models import Product
+from proj.tasks import send_order
+
+
+class test_send_order:
+
+    @patch('proj.tasks.Product.order')  # patch Product in the task's module
+    def test_success(self, product_order):
+        product = Product.objects.create(name='Foo')
+        send_order(product.pk, 3, Decimal(30.3))
+        product_order.assert_called_with(3, Decimal(30.3))
+
+    @patch('proj.tasks.Product.order')
+    @patch('proj.tasks.send_order.retry')
+    def test_failure(self, send_order_retry, product_order):
+        product = Product.objects.create(name='Foo')
+
+        # Simulate a database error
+        send_order_retry.side_effect = Retry()
+        product_order.side_effect = OperationalError()
+
+        with raises(Retry):
+            send_order(product.pk, 3, Decimal(30.6))
+```
+
+<Note>
+  A `bind=True` task receives `self` (the task instance) as its first argument. When you call the task function directly in tests, Python passes `self` automatically — you call `send_order(pk, qty, price)`, not `send_order(task_instance, pk, qty, price)`.
+</Note>
+
+## Eager mode
+
+Eager mode (`task_always_eager=True`) runs tasks synchronously in the calling process instead of sending them to a broker. It can be useful for quick smoke tests, but it is **not suitable as a primary testing strategy**.
+
+<Warning>
+  Eager mode is an emulation of worker execution, not a faithful replica. Serialization, result backend writes (disabled by default in eager mode), transaction isolation, and pool behavior all differ from a real worker. Tests that pass in eager mode can fail in production.
+</Warning>
+
+If you do use eager mode, enable `task_store_eager_result=True` to write results to the backend, which mirrors real worker behavior more closely:
+
+```python
+app.conf.update(
+    task_always_eager=True,
+    task_store_eager_result=True,
+)
+
+result = add.delay(2, 2)
+assert result.get() == 4
+```
+
+In Django settings with the `CELERY_` namespace:
+
+```python settings.py
+CELERY_TASK_ALWAYS_EAGER = True
+CELERY_TASK_STORE_EAGER_RESULT = True
+```
+
+## pytest plugin
+
+Celery ships a pytest plugin that provides fixtures for both function-scoped and session-scoped test workers.
+
+### Enabling the plugin
+
+Choose one of three methods:
+
+<Tabs>
+  <Tab title="pip extra">
+    ```bash
+    pip install "celery[pytest]"
+    ```
+  </Tab>
+  <Tab title="conftest.py">
+    ```python conftest.py
+    pytest_plugins = ('celery.contrib.pytest',)
+    ```
+  </Tab>
+  <Tab title="environment variable">
+    ```bash
+    PYTEST_PLUGINS=celery.contrib.pytest pytest
+    ```
+  </Tab>
+</Tabs>
+
+### celery mark — per-test configuration
+
+Override the Celery configuration for a single test or an entire class using the `@pytest.mark.celery` mark:
+
+```python
+import pytest
+
+
+@pytest.mark.celery(result_backend='redis://')
+def test_with_redis_backend():
+    ...
+
+
+@pytest.mark.celery(result_backend='redis://')
+class test_something:
+
+    def test_one(self):
+        ...
+
+    def test_two(self):
+        ...
+```
+
+### celery_app — function-scoped test app
+
+The `celery_app` fixture provides a fresh Celery app instance for each test. Use it alongside `celery_worker` to run integration tests with a real worker thread:
+
+```python
+def test_create_task(celery_app, celery_worker):
+    @celery_app.task
+    def mul(x, y):
+        return x * y
+
+    celery_worker.reload()
+    assert mul.delay(4, 4).get(timeout=10) == 16
+```
+
+### celery_worker — embedded live worker
+
+The `celery_worker` fixture starts a real Celery worker in a background thread that lives for the duration of the test. This lets you test actual task dispatch, serialization, and result retrieval:
+
+```python conftest.py
+import pytest
+
+
+@pytest.fixture(scope='session')
+def celery_config():
+    return {
+        'broker_url': 'amqp://',
+        'result_backend': 'redis://',
+    }
+```
+
+```python test_integration.py
+def test_add(celery_worker):
+    mytask.delay()
+
+
+@pytest.mark.celery(result_backend='rpc')
+def test_other(celery_worker):
+    ...
+```
+
+The worker shuts down as soon as the test completes and waits up to 10 seconds for outstanding tasks to finish. Customize the timeout in `celery_worker_parameters`:
+
+```python conftest.py
+@pytest.fixture(scope='session')
+def celery_worker_parameters():
+    return {'shutdown_timeout': 30}
+```
+
+## Session-scoped fixtures
+
+Use session-scoped fixtures when you want a single worker shared across all tests in the suite. This is faster but means test isolation depends on task idempotency.
+
+### celery_session_worker
+
+```python conftest.py
+import pytest
+
+
+@pytest.fixture(scope='session')
+def celery_config():
+    return {
+        'broker_url': 'amqp://',
+        'result_backend': 'rpc',
+    }
+```
+
+```python test_suite.py
+def test_add_task(celery_session_worker):
+    assert add.delay(2, 2).get() == 4
+```
+
+<Warning>
+  Avoid mixing `celery_worker` (function scope) and `celery_session_worker` (session scope) in the same test suite — the interaction between the two can cause unexpected failures.
+</Warning>
+
+## Full fixture reference
+
+<AccordionGroup>
+  <Accordion title="celery_config — configure the test app">
+    Override this session fixture to set broker URL, result backend, and any other Celery configuration:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_config():
+        return {
+            'broker_url': 'amqp://',
+            'result_backend': 'rpc',
+        }
+    ```
+  </Accordion>
+
+  <Accordion title="celery_parameters — change Celery() init arguments">
+    Pass arguments directly to the `Celery()` constructor. Useful for custom task base classes:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_parameters():
+        return {
+            'task_cls': my.package.MyCustomTaskClass,
+            'strict_typing': False,
+        }
+    ```
+  </Accordion>
+
+  <Accordion title="celery_worker_parameters — configure worker init">
+    Change the parameters passed to `WorkController` when the embedded worker starts:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_worker_parameters():
+        return {
+            'queues': ('high-prio', 'low-prio'),
+            'exclude_queues': ('celery',),
+        }
+    ```
+  </Accordion>
+
+  <Accordion title="celery_worker_pool — set the execution pool">
+    The embedded worker uses the `solo` pool by default (single-threaded, no forking). Switch to `prefork` for closer production parity:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_worker_pool():
+        return 'prefork'
+    ```
+
+    <Warning>
+      You cannot use the `gevent` or `eventlet` pools unless your entire test suite runs with the corresponding monkeypatches enabled.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="celery_includes — import modules into the worker">
+    Specify modules the embedded worker should import at startup. Include task modules and any signal handler modules:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_includes():
+        return [
+            'proj.tests.tasks',
+            'proj.tests.celery_signal_handlers',
+        ]
+    ```
+  </Accordion>
+
+  <Accordion title="celery_enable_logging — turn on worker logging">
+    By default, the embedded worker suppresses logging output. Enable it to debug test failures:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def celery_enable_logging():
+        return True
+    ```
+  </Accordion>
+
+  <Accordion title="use_celery_app_trap — prevent accidental default app usage">
+    Raise an exception whenever code tries to access the default or current Celery app, helping you catch app-scope bugs:
+
+    ```python conftest.py
+    @pytest.fixture(scope='session')
+    def use_celery_app_trap():
+        return True
+    ```
+
+    Mark individual tests that legitimately need the default app:
+
+    ```python
+    @pytest.mark.usefixtures('depends_on_current_app')
+    def test_something():
+        something()
+    ```
+  </Accordion>
+
+  <Accordion title="celery_session_app — session-scoped app instance">
+    Use this fixture in other session-scoped fixtures that need a reference to the Celery app without starting a worker.
+  </Accordion>
+</AccordionGroup>
+
+## Enabling heartbeats
+
+By default, the test worker does not send `worker-online`, `worker-offline`, or `worker-heartbeat` events. Enable them when your tests depend on worker events:
+
+```python conftest.py
+@pytest.fixture(scope='session')
+def celery_worker_parameters():
+    return {'without_heartbeat': False}
+```
+
+<CardGroup cols={2}>
+  <Card title="Signals" icon="bell" href="/integrations/signals">
+    Connect to task lifecycle signals to observe execution in tests.
+  </Card>
+  <Card title="Django integration" icon="leaf" href="/integrations/django">
+    Set up Celery in a Django project with shared tasks and Django settings.
+  </Card>
+</CardGroup>

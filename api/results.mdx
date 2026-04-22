@@ -1,0 +1,519 @@
+---
+title: "AsyncResult & GroupResult — Task Result API"
+description: "Reference for celery.result.AsyncResult and GroupResult: state machine, get(), collect(), revoke(), join(), result expiration, and backend behavior."
+---
+
+`AsyncResult` is the future-like object returned every time you dispatch a task with `delay()` or `apply_async()`. It gives you a handle to check state, retrieve the return value, or cancel the task — regardless of whether it has run yet. `GroupResult` extends this to a set of parallel tasks dispatched by a `group`.
+
+```python
+from celery.result import AsyncResult, GroupResult
+
+result: AsyncResult = my_task.delay(42)
+print(result.id)        # "f3d2a1c8-..."
+print(result.state)     # "PENDING"
+print(result.get(timeout=30))  # blocks until done, then returns value
+```
+
+---
+
+## `AsyncResult`
+
+### Constructor
+
+```python
+AsyncResult(id, backend=None, task_name=None, app=None, parent=None)
+```
+
+<ParamField path="id" type="str" required>
+  The task's UUID. You can store this string and reconstruct the result handle anywhere in your application.
+
+  ```python
+  result = my_task.delay(x=5)
+  task_id = result.id
+
+  # Later, anywhere:
+  result = AsyncResult(task_id)
+  print(result.state)
+  ```
+</ParamField>
+
+<ParamField path="backend" type="Backend" optional>
+  Result backend instance. Defaults to `app.backend`.
+</ParamField>
+
+<ParamField path="app" type="Celery" optional>
+  App instance used to resolve the backend. Defaults to `current_app`.
+</ParamField>
+
+<ParamField path="parent" type="AsyncResult" optional>
+  The parent result in a chain. Used by `collect()` and `get()` to follow the dependency graph.
+</ParamField>
+
+---
+
+### Properties
+
+<ResponseField name="id" type="str">
+  The task's UUID string. Also accessible as `result.task_id` (compatibility alias).
+</ResponseField>
+
+<ResponseField name="state" type="str">
+  The task's current state string. Also accessible as `result.status`.
+
+  <Expandable title="Possible states">
+    | State | Meaning |
+    |---|---|
+    | `PENDING` | The task has not been picked up yet — or the task ID is unknown / result has expired. |
+    | `STARTED` | A worker has begun executing the task. Only reported when `track_started=True`. |
+    | `RETRY` | The task failed and has been re-queued for a retry attempt. |
+    | `SUCCESS` | The task completed successfully. `result.result` holds the return value. |
+    | `FAILURE` | The task raised an unhandled exception. `result.result` holds the exception instance. |
+    | `REVOKED` | The task was cancelled with `revoke()` before a worker picked it up. |
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="result" type="Any">
+  The task's return value when state is `SUCCESS`, or the raised exception instance when state is `FAILURE`. Also accessible as `result.info`.
+</ResponseField>
+
+<ResponseField name="traceback" type="str | None">
+  String-formatted traceback from the failing worker. `None` when the task succeeded.
+</ResponseField>
+
+<ResponseField name="date_done" type="datetime | None">
+  UTC datetime when the task completed (success or failure). `None` for non-terminal states.
+</ResponseField>
+
+<ResponseField name="name" type="str | None">
+  The registered task name, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="args" type="tuple | None">
+  The positional arguments the task was called with, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="kwargs" type="dict | None">
+  The keyword arguments the task was called with, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="worker" type="str | None">
+  The hostname of the worker that executed the task, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="retries" type="int | None">
+  The retry count at task completion, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="queue" type="str | None">
+  The queue the task was consumed from, if stored by the backend.
+</ResponseField>
+
+<ResponseField name="children" type="List[AsyncResult] | None">
+  Child results spawned by this task (requires `trail=True` on the task).
+</ResponseField>
+
+<ResponseField name="parent" type="AsyncResult | None">
+  The parent result in a chain. Follows the `result.parent` chain to traverse all steps.
+</ResponseField>
+
+---
+
+### `get()`
+
+```python
+result.get(
+    timeout=None,
+    propagate=True,
+    interval=0.5,
+    no_ack=True,
+    follow_parents=True,
+    disable_sync_subtasks=True,
+) -> Any
+```
+
+Block until the task completes and return its result.
+
+<ParamField path="timeout" type="float" optional>
+  Maximum seconds to wait before raising `celery.exceptions.TimeoutError`. When `None`, waits forever.
+</ParamField>
+
+<ParamField path="propagate" type="bool" default="True">
+  When `True`, re-raises the task's exception in the calling process. When `False`, returns the exception instance instead of raising it.
+</ParamField>
+
+<ParamField path="interval" type="float" default="0.5">
+  Polling interval in seconds for backends that require polling (database, cache). Has no effect on Redis or AMQP backends which use push notification.
+</ParamField>
+
+<ParamField path="follow_parents" type="bool" default="True">
+  Re-raise exceptions from parent tasks in the chain before returning.
+</ParamField>
+
+<ParamField path="disable_sync_subtasks" type="bool" default="True">
+  Prevent calling `get()` from within a running task. Disable this only if you fully understand the deadlock risks.
+</ParamField>
+
+<ResponseField name="return" type="Any">
+  The task's return value, or the exception instance if `propagate=False` and the task failed.
+</ResponseField>
+
+<Warning>
+  Never call `result.get()` from within a task — it can cause deadlocks. If you must wait for a subtask inside a task, use `allow_join_result()` and understand the risks fully.
+</Warning>
+
+```python
+result = add.delay(2, 2)
+
+# Simple blocking get
+value = result.get(timeout=10)
+
+# Get without raising (inspect the exception yourself)
+value = result.get(propagate=False)
+if result.failed():
+    logger.error("Task failed: %s", value)
+```
+
+---
+
+### State-query methods
+
+#### `ready()`
+
+```python
+result.ready() -> bool
+```
+
+Return `True` if the task has reached a terminal state (`SUCCESS`, `FAILURE`, or `REVOKED`). Does not block.
+
+#### `successful()`
+
+```python
+result.successful() -> bool
+```
+
+Return `True` only when `state == "SUCCESS"`.
+
+#### `failed()`
+
+```python
+result.failed() -> bool
+```
+
+Return `True` only when `state == "FAILURE"`.
+
+#### `exists()`
+
+```python
+result.exists() -> bool
+```
+
+Return `True` if the backend holds a record for this task ID. Distinguishes between a genuinely pending task and an unknown/expired task ID (both show `PENDING` state). Added in Celery 5.7.0.
+
+```python
+result = AsyncResult("some-id")
+if not result.exists():
+    print("Task ID not found — it may have expired or never existed")
+elif not result.ready():
+    print("Task is queued or running")
+```
+
+---
+
+### `collect(intermediate=False, **kwargs)`
+
+```python
+result.collect(intermediate=False, **kwargs)
+```
+
+An iterator that recursively yields `(AsyncResult, value)` tuples for this task and all its child tasks (spawned subtasks). Requires `trail=True` on all tasks in the graph.
+
+```python
+@app.task(trail=True)
+def parent_task(n):
+    return group(child_task.s(i) for i in range(n))()
+
+result = parent_task.delay(5)
+for child_result, value in result.collect():
+    print(f"{child_result.id}: {value}")
+```
+
+---
+
+### `forget()`
+
+```python
+result.forget()
+```
+
+Delete the result from the backend and remove any pending callbacks. Frees backend storage immediately instead of waiting for expiry.
+
+---
+
+### `revoke(connection=None, terminate=False, signal=None, wait=False, timeout=None)`
+
+```python
+result.revoke(
+    connection=None,
+    terminate=False,
+    signal=None,
+    wait=False,
+    timeout=None,
+)
+```
+
+Send a revoke signal to all workers. Workers that have not yet started the task will skip it.
+
+<ParamField path="terminate" type="bool" default="False">
+  Also terminate the process currently executing the task (if any).
+</ParamField>
+
+<ParamField path="signal" type="str" optional>
+  Signal name to send when `terminate=True`. Defaults to `TERM`.
+</ParamField>
+
+<ParamField path="wait" type="bool" default="False">
+  Wait for worker acknowledgements before returning.
+</ParamField>
+
+<ParamField path="timeout" type="float" optional>
+  Seconds to wait for replies when `wait=True`.
+</ParamField>
+
+```python
+result = long_running_task.delay()
+
+# Politely ask workers to skip it
+result.revoke()
+
+# Forcefully kill the executing process
+result.revoke(terminate=True, signal="SIGKILL")
+```
+
+---
+
+## Result states reference
+
+<CardGroup cols={2}>
+  <Card title="PENDING" icon="clock">
+    The task is waiting for execution. Also returned for unknown task IDs and expired results. Use `exists()` to distinguish these cases.
+  </Card>
+  <Card title="STARTED" icon="play">
+    A worker has begun executing the task. Only reported when `track_started=True` is set on the task or globally.
+  </Card>
+  <Card title="RETRY" icon="rotate">
+    The task failed and has been scheduled for a retry. `result.result` holds the exception that triggered the retry.
+  </Card>
+  <Card title="SUCCESS" icon="check">
+    Execution completed normally. `result.result` holds the function's return value.
+  </Card>
+  <Card title="FAILURE" icon="x">
+    The task raised an unhandled exception or exceeded `max_retries`. `result.result` holds the exception; `result.traceback` holds the formatted traceback string.
+  </Card>
+  <Card title="REVOKED" icon="ban">
+    The task was cancelled with `revoke()` before execution started. The message is discarded by the worker.
+  </Card>
+</CardGroup>
+
+---
+
+## `GroupResult`
+
+`GroupResult` is returned when a `group` is dispatched. It extends `ResultSet` with a group UUID and convenience methods that operate on all member results.
+
+### Constructor
+
+```python
+GroupResult(id=None, results=None, parent=None, **kwargs)
+```
+
+<ParamField path="id" type="str" optional>
+  UUID of the group. Auto-generated by `group.apply_async()`.
+</ParamField>
+
+<ParamField path="results" type="List[AsyncResult]" optional>
+  Individual task results. Each element corresponds to one task in the group, in order.
+</ParamField>
+
+### Properties
+
+<ResponseField name="results" type="List[AsyncResult]">
+  The list of individual `AsyncResult` instances, one per task in the group.
+</ResponseField>
+
+<ResponseField name="id" type="str">
+  The group's UUID. Use this to save and restore the `GroupResult` via `save()` / `restore()`.
+</ResponseField>
+
+### State methods
+
+```python
+grp = group(add.s(i, i) for i in range(5))()
+
+grp.successful()        # True if ALL tasks succeeded
+grp.failed()            # True if ANY task failed
+grp.waiting()           # True if ANY task is still pending/running
+grp.ready()             # True if ALL tasks are in a terminal state
+grp.completed_count()   # int — number of successfully completed tasks
+```
+
+### `join(timeout=None, propagate=True, interval=0.5, callback=None, **kwargs)`
+
+Block until all tasks complete and return an ordered list of results.
+
+<ParamField path="timeout" type="float" optional>
+  Maximum wait time in seconds before raising `TimeoutError`.
+</ParamField>
+
+<ParamField path="propagate" type="bool" default="True">
+  Re-raise the first exception encountered across all results.
+</ParamField>
+
+<ParamField path="callback" type="Callable" optional>
+  Called for each result as it arrives with signature `(task_id, value)`. When provided, `join()` returns an empty list.
+</ParamField>
+
+```python
+results = grp.join(timeout=60)  # [0, 2, 4, 6, 8]
+```
+
+### `join_native(timeout=None, propagate=True, interval=0.5, **kwargs)`
+
+Backend-optimised version of `join()`. Supported on Redis, AMQP, and RabbitMQ backends. Falls back to `join()` on other backends.
+
+### `forget()`
+
+Discard all results in the group from the backend.
+
+### `save(backend=None)` / `GroupResult.restore(id, backend=None, app=None)`
+
+Persist and retrieve a `GroupResult` across processes:
+
+```python
+grp_result = group(add.s(i, i) for i in range(100))()
+grp_result.save()
+group_id = grp_result.id
+
+# Later, in another process:
+grp_result = GroupResult.restore(group_id)
+print(grp_result.join())
+```
+
+---
+
+## Result backend effects
+
+The configured `result_backend` determines how results are stored and queried.
+
+<AccordionGroup>
+  <Accordion title="Redis backend">
+    Results are stored as Redis keys with a configurable TTL set by `result_expires`. `join_native()` uses Redis pub/sub for push-based result collection — no polling. Supports `exists()`.
+    ```python
+    app.conf.result_backend = "redis://localhost:6379/1"
+    app.conf.result_expires = 3600  # 1 hour
+    ```
+  </Accordion>
+  <Accordion title="RabbitMQ / AMQP backend">
+    Results are delivered as one-time messages to the caller. Highly efficient for single-consumer patterns. Does not support `exists()` or `join_native()` across processes. Results expire when the reply queue is consumed or deleted.
+    ```python
+    app.conf.result_backend = "rpc://"
+    ```
+  </Accordion>
+  <Accordion title="Database backend (SQLAlchemy)">
+    Results are rows in a relational database. Supports `exists()` and arbitrary query patterns. `join()` uses polling. Requires periodic cleanup — configure `celery beat` with `celery.backend_cleanup`.
+    ```python
+    app.conf.result_backend = "db+postgresql://user:pw@host/celerydb"
+    ```
+  </Accordion>
+  <Accordion title="Cache backend (Memcached / filesystem)">
+    Fast but lossy. Items may be evicted under memory pressure. `result_expires` sets the cache TTL. Does not support `exists()` reliably.
+    ```python
+    app.conf.result_backend = "cache+memcached://127.0.0.1:11211/"
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Result expiration
+
+Set `result_expires` to control how long results are retained in the backend. The default is `86400` seconds (24 hours).
+
+```python
+app.conf.result_expires = 3600   # 1 hour
+```
+
+For database backends, results are only purged when the `celery.backend_cleanup` periodic task runs. Schedule it with Celery Beat:
+
+```python
+from celery.schedules import crontab
+
+app.conf.beat_schedule = {
+    "cleanup-results": {
+        "task": "celery.backend_cleanup",
+        "schedule": crontab(hour=4, minute=0),  # daily at 04:00
+    }
+}
+```
+
+<Tip>
+  Call `result.forget()` explicitly on `AsyncResult` objects you no longer need, rather than waiting for expiry, to keep your backend lean in high-throughput systems.
+</Tip>
+
+---
+
+## Usage patterns
+
+<CodeGroup>
+  ```python Poll for completion
+  import time
+  result = slow_task.delay()
+
+  while not result.ready():
+      print(f"State: {result.state}")
+      time.sleep(2)
+
+  if result.successful():
+      print("Result:", result.result)
+  else:
+      print("Failed:", result.traceback)
+  ```
+
+  ```python Fan-out and join
+  from celery import group
+
+  job = group(add.s(i, i) for i in range(10))
+  grp = job.apply_async()
+
+  # Progress monitoring
+  while grp.waiting():
+      done = grp.completed_count()
+      print(f"{done}/{len(grp.results)} complete")
+      time.sleep(1)
+
+  values = grp.join(timeout=60)
+  print(values)
+  ```
+
+  ```python Non-propagating get
+  result = risky_task.delay()
+  value = result.get(propagate=False)
+
+  if result.failed():
+      logger.error("Task %s failed: %r", result.id, value)
+      # value is the exception instance
+  else:
+      process(value)
+  ```
+
+  ```python Save/restore across requests
+  # In a web request handler:
+  result = export_report.delay(report_id)
+  session["export_task_id"] = result.id
+  return redirect("/status")
+
+  # In the status endpoint:
+  task_id = session.get("export_task_id")
+  result = AsyncResult(task_id)
+  return {"state": result.state, "ready": result.ready()}
+  ```
+</CodeGroup>

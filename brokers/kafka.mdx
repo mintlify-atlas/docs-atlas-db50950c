@@ -1,0 +1,201 @@
+---
+title: 'Kafka Broker for Celery: Setup, Auth, and Limitations'
+description: 'Configure Celery to use Apache Kafka as a broker with SASL/SSL authentication, topic routing, and an understanding of current limitations compared to AMQP.'
+---
+
+Celery supports Apache Kafka as a broker through the `confluentkafka` transport, which wraps the `confluent-kafka` Python library. Kafka's distributed log architecture differs fundamentally from AMQP — queues map to Kafka topics, and message ordering, retention, and consumer group semantics behave differently than you may expect from RabbitMQ or Redis. Read the limitations section before choosing Kafka for a new deployment.
+
+## Installation
+
+Install Celery with the Kafka extras:
+
+```bash
+pip install "celery[kafka]"
+```
+
+This installs `confluent-kafka` and the `confluentkafka` transport provided by kombu.
+
+## Basic configuration
+
+<Steps>
+  <Step title="Create celeryconfig.py">
+    Configure the broker URL and transport options. The broker URL uses the `confluentkafka://` scheme:
+
+    ```python celeryconfig.py
+    import os
+
+    task_serializer = 'json'
+    broker_connection_retry_on_startup = True
+
+    broker_transport_options = {
+        # Set to True if the topic does not yet exist and you want Celery to create it
+        # 'allow_create_topics': True,
+    }
+
+    sasl_username = os.environ["SASL_USERNAME"]
+    sasl_password = os.environ["SASL_PASSWORD"]
+
+    broker_url = f"confluentkafka://{sasl_username}:{sasl_password}@broker:9094"
+
+    broker_transport_options.update({
+        "security_protocol": "SASL_SSL",
+        "sasl_mechanism": "SCRAM-SHA-512",
+        "kafka_admin_config": {
+            "sasl.username": sasl_username,
+            "sasl.password": sasl_password,
+        },
+        "kafka_common_config": {
+            "sasl.username": sasl_username,
+            "sasl.password": sasl_password,
+            "security.protocol": "SASL_SSL",
+            "sasl.mechanism": "SCRAM-SHA-512",
+            "bootstrap.servers": "broker:9094",
+        },
+    })
+    ```
+  </Step>
+  <Step title="Create tasks.py">
+    Load configuration from the config module and define your tasks:
+
+    ```python tasks.py
+    from celery import Celery
+
+    app = Celery('tasks')
+    app.config_from_object('celeryconfig')
+
+
+    @app.task
+    def add(x, y):
+        return x + y
+    ```
+  </Step>
+  <Step title="Start a worker">
+    ```bash
+    celery -A tasks worker --loglevel=info
+    ```
+  </Step>
+</Steps>
+
+## Authentication
+
+Celery's Kafka transport passes authentication credentials through `kafka_common_config`, which is forwarded directly to the underlying `confluent-kafka` producer and consumer clients.
+
+<Tabs>
+  <Tab title="SASL/SSL (SCRAM-SHA-512)">
+    ```python celeryconfig.py
+    import os
+
+    sasl_username = os.environ["SASL_USERNAME"]
+    sasl_password = os.environ["SASL_PASSWORD"]
+
+    broker_url = f"confluentkafka://{sasl_username}:{sasl_password}@broker:9094"
+
+    broker_transport_options = {
+        "security_protocol": "SASL_SSL",
+        "sasl_mechanism": "SCRAM-SHA-512",
+        "kafka_common_config": {
+            "sasl.username": sasl_username,
+            "sasl.password": sasl_password,
+            "security.protocol": "SASL_SSL",
+            "sasl.mechanism": "SCRAM-SHA-512",
+            "bootstrap.servers": "broker:9094",
+        },
+    }
+    ```
+  </Tab>
+  <Tab title="No authentication (development)">
+    For a local Kafka instance without authentication:
+
+    ```python celeryconfig.py
+    broker_url = "confluentkafka://localhost:9092"
+
+    broker_transport_options = {
+        "kafka_common_config": {
+            "bootstrap.servers": "localhost:9092",
+        },
+    }
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  Credentials are passed via environment variables (`SASL_USERNAME`, `SASL_PASSWORD`). Never hard-code credentials directly in your configuration files or commit them to version control.
+</Note>
+
+## Topic configuration
+
+Celery queues are routed directly to Kafka topics. The queue name becomes the topic name one-to-one:
+
+```text
+Celery queue "add_queue"  →  Kafka topic "add_queue"
+```
+
+If the topic does not already exist in Kafka, set `allow_create_topics` in `broker_transport_options`:
+
+```python celeryconfig.py
+broker_transport_options = {
+    'allow_create_topics': True,
+    # ... other options
+}
+```
+
+<Note>
+  `allow_create_topics` is only required when topics do not pre-exist. If your Kafka cluster has auto-topic-creation disabled and you do not set this option, publishing to a non-existent topic will fail. For production environments, pre-create topics with appropriate partition counts and retention settings outside of Celery.
+</Note>
+
+## Result backend
+
+Kafka cannot be used as a result backend. You must configure a separate backend. A SQLAlchemy-compatible database is a straightforward choice:
+
+```python celeryconfig.py
+# PostgreSQL example
+result_backend = 'db+postgresql://postgres:example@localhost/postgres'
+```
+
+Other supported result backends include Redis, DynamoDB, and MongoDB — any backend not dependent on the broker transport.
+
+## Canvas support
+
+Celery's canvas primitives — `chain`, `group`, and `chord` — work with the Kafka broker when a compatible result backend is configured. Behaviour matches what you would expect from other brokers.
+
+## Limitations
+
+<Warning>
+  Kafka broker support in Celery is currently **experimental**. Review these limitations before using Kafka in production.
+</Warning>
+
+<AccordionGroup>
+  <Accordion title="Single worker only">
+    Currently, only **one worker** can be used when Kafka is the broker. Running multiple workers against the same Kafka broker is not yet supported due to consumer group coordination issues in the underlying kombu transport.
+
+    See [kombu issue #1785](https://github.com/celery/kombu/issues/1785) for status.
+  </Accordion>
+  <Accordion title="No task acknowledgement semantics like AMQP">
+    Kafka uses offset commits rather than per-message acknowledgements. This means Celery's `task_acks_late` and related delivery guarantee semantics work differently — and less reliably — than with RabbitMQ or Redis.
+  </Accordion>
+  <Accordion title="No remote control commands">
+    Worker remote control commands (`celery inspect`, `celery control`) are not available with the Kafka transport.
+  </Accordion>
+  <Accordion title="Topic pre-creation recommended">
+    Kafka topic partition count affects parallelism and throughput. Celery cannot configure per-topic partition counts — pre-create topics with the desired settings using the Kafka Admin API or your cluster management tooling.
+  </Accordion>
+  <Accordion title="No result backend via Kafka">
+    Kafka cannot store task results. You must use a separate result backend (Redis, database, DynamoDB, etc.).
+  </Accordion>
+</AccordionGroup>
+
+## Comparison with AMQP brokers
+
+| Feature | Kafka | RabbitMQ | Redis |
+|---|---|---|---|
+| Message persistence | Log-based, configurable retention | Durable queues | In-memory, optional AOF/RDB |
+| Multi-worker support | Not yet | Yes | Yes |
+| Result backend | No (separate required) | Via RPC or separate | Yes (built-in) |
+| Remote control | No | Yes | Yes |
+| At-least-once delivery | Yes | Yes | Yes |
+| ETA / countdown tasks | Limited | Full support | Supported (visibility timeout caveat) |
+| Production readiness | Experimental | Recommended | Common |
+
+<Tip>
+  For most production workloads, RabbitMQ or Redis are more mature and better-supported choices. Consider Kafka if your organization already operates a Kafka cluster and you want to consolidate messaging infrastructure — but verify that the single-worker limitation does not block your use case.
+</Tip>

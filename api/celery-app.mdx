@@ -1,0 +1,499 @@
+---
+title: "Celery Application Object: Configuration and Task API"
+description: "Reference for the Celery class: constructor params, config methods, @app.task decorator, shared_task, send_task, autodiscover_tasks, and the current_app proxy."
+---
+
+The `Celery` class is the central object of every Celery project. It holds configuration, owns the task registry, manages broker connections, and provides the `@app.task` decorator that turns ordinary Python functions into distributed tasks. You typically create exactly one instance per project and import it wherever tasks need to be defined or dispatched.
+
+```python
+from celery import Celery
+
+app = Celery(
+    "myproject",
+    broker="redis://localhost:6379/0",
+    backend="redis://localhost:6379/1",
+    include=["myproject.tasks"],
+)
+```
+
+---
+
+## Constructor
+
+```python
+Celery(
+    main=None,
+    broker=None,
+    backend=None,
+    include=None,
+    config_source=None,
+    set_as_current=True,
+    task_cls=None,
+    autofinalize=True,
+    namespace=None,
+    strict_typing=True,
+    **kwargs,
+)
+```
+
+<ParamField path="main" type="str" optional>
+  Name of the main module. Used as the prefix when auto-generating task names. Set this to `__name__` in your project's app module so that task names are stable across workers.
+</ParamField>
+
+<ParamField path="broker" type="str" optional>
+  URL of the default message broker. Equivalent to setting `broker_url` in configuration. Examples: `"redis://localhost:6379/0"`, `"amqp://guest@localhost//"`, `"sqs://"`.
+</ParamField>
+
+<ParamField path="backend" type="str | Type" optional>
+  Result store backend class or URL string. Equivalent to the `result_backend` configuration key. Examples: `"redis://localhost:6379/1"`, `"db+postgresql://user:pw@host/db"`, `"cache+memcached://127.0.0.1:11211/"`.
+</ParamField>
+
+<ParamField path="include" type="List[str]" optional>
+  List of module paths that every worker imports on startup. Each module is expected to define tasks using the `@app.task` decorator or equivalent.
+
+  ```python
+  app = Celery(include=["myproject.tasks", "myproject.periodic"])
+  ```
+</ParamField>
+
+<ParamField path="config_source" type="str | object" optional>
+  Read initial configuration from a class or module. Accepts a dotted import path string or a Python object. Equivalent to calling `config_from_object()` immediately after construction.
+</ParamField>
+
+<ParamField path="set_as_current" type="bool" default="True">
+  Make this instance the thread-local current app, accessible via `celery.current_app`. Set to `False` when creating secondary apps for testing or isolation.
+</ParamField>
+
+<ParamField path="task_cls" type="str | Type[Task]" optional>
+  Custom base `Task` class (or its dotted import path) to use for every task created with `@app.task`. Useful for injecting shared behaviour such as logging or database session management.
+</ParamField>
+
+<ParamField path="autofinalize" type="bool" default="True">
+  When `True`, the app finalizes itself on first task use. When `False`, you must call `app.finalize()` manually; accessing the task registry before finalization raises `RuntimeError`.
+</ParamField>
+
+<ParamField path="namespace" type="str" optional>
+  Configuration key prefix. When set, Celery looks for settings prefixed with this string (e.g., `CELERY_BROKER_URL` for `namespace="CELERY"`). Useful in environments where multiple libraries share the same config module.
+</ParamField>
+
+<ParamField path="strict_typing" type="bool" default="True">
+  Enforce argument type checking against task signatures. Mirrors the `Task.typing` attribute for all tasks bound to this app.
+</ParamField>
+
+---
+
+## Configuration methods
+
+### `config_from_object()`
+
+```python
+app.config_from_object(obj, silent=False, force=False, namespace=None)
+```
+
+Load configuration from a Python module, dotted import path, or any object whose attributes are valid Celery settings.
+
+<ParamField path="obj" type="str | object" required>
+  The configuration source. Can be a dotted module path string (`"myproject.celeryconfig"`) or an already-imported module or class.
+</ParamField>
+
+<ParamField path="silent" type="bool" default="False">
+  When `True`, import errors are suppressed. Useful for optional config files.
+</ParamField>
+
+<ParamField path="force" type="bool" default="False">
+  Read configuration immediately instead of deferring until first use.
+</ParamField>
+
+<Tabs>
+  <Tab title="Module path">
+    ```python
+    app.config_from_object("myproject.celeryconfig")
+    ```
+  </Tab>
+  <Tab title="Imported module">
+    ```python
+    from myproject import celeryconfig
+    app.config_from_object(celeryconfig)
+    ```
+  </Tab>
+  <Tab title="Class">
+    ```python
+    class Config:
+        broker_url = "redis://localhost:6379/0"
+        result_backend = "redis://localhost:6379/1"
+        task_serializer = "json"
+
+    app.config_from_object(Config)
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### `config_from_envvar()`
+
+```python
+app.config_from_envvar(variable_name, silent=False, force=False)
+```
+
+Read the configuration module path from an environment variable.
+
+<ParamField path="variable_name" type="str" required>
+  Name of the environment variable that holds the dotted path to the configuration module (e.g., `"CELERY_CONFIG_MODULE"`).
+</ParamField>
+
+<ParamField path="silent" type="bool" default="False">
+  When `True`, return `False` instead of raising `ImproperlyConfigured` if the variable is not set.
+</ParamField>
+
+```python
+import os
+os.environ["CELERY_CONFIG_MODULE"] = "myproject.celeryconfig"
+app.config_from_envvar("CELERY_CONFIG_MODULE")
+```
+
+---
+
+### `autodiscover_tasks()`
+
+```python
+app.autodiscover_tasks(packages=None, related_name="tasks", force=False)
+```
+
+Automatically import `<package>.tasks` from each package in `packages`. This saves you from manually listing every task module in `include`.
+
+<ParamField path="packages" type="List[str] | Callable" optional>
+  List of top-level package names to search, or a zero-argument callable that returns such a list (evaluated lazily). When omitted, Celery delegates discovery to installed fix-ups (e.g., the Django fix-up uses `INSTALLED_APPS`).
+</ParamField>
+
+<ParamField path="related_name" type="str" default='"tasks"'>
+  The sub-module name to import from each package. Use `None` to import the package itself.
+</ParamField>
+
+<ParamField path="force" type="bool" default="False">
+  Run discovery immediately instead of waiting for the worker's import phase.
+</ParamField>
+
+<Tabs>
+  <Tab title="Explicit packages">
+    ```python
+    app.autodiscover_tasks(["orders", "payments", "notifications"])
+    ```
+  </Tab>
+  <Tab title="Django (INSTALLED_APPS)">
+    ```python
+    # Django projects: omit packages entirely.
+    # The django fix-up reads INSTALLED_APPS automatically.
+    app.autodiscover_tasks()
+    ```
+  </Tab>
+  <Tab title="Lazy callable">
+    ```python
+    # Evaluated only when the worker needs them.
+    app.autodiscover_tasks(lambda: settings.INSTALLED_APPS)
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Task decorator — `@app.task()`
+
+```python
+@app.task(
+    name=None,
+    bind=False,
+    base=None,
+    max_retries=3,
+    default_retry_delay=180,
+    rate_limit=None,
+    time_limit=None,
+    soft_time_limit=None,
+    ignore_result=None,
+    store_errors_even_if_ignored=None,
+    serializer=None,
+    compression=None,
+    backend=None,
+    acks_late=None,
+    track_started=None,
+    typing=None,
+    autoretry_for=(),
+    retry_kwargs=None,
+    retry_backoff=False,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    pydantic=False,
+)
+```
+
+Decorator that converts any callable into a registered Celery task.
+
+<AccordionGroup>
+  <Accordion title="Identity options">
+    <ParamField path="name" type="str" optional>
+      Explicit task name. Defaults to `"<module>.<function_name>"`. Set an explicit name to insulate your tasks from module refactors.
+    </ParamField>
+
+    <ParamField path="bind" type="bool" default="False">
+      When `True`, the task instance is passed as the first argument (`self`), giving access to `self.request`, `self.retry()`, and other task-instance attributes.
+
+      ```python
+      @app.task(bind=True)
+      def my_task(self, x, y):
+          try:
+              return x / y
+          except ZeroDivisionError as exc:
+              raise self.retry(exc=exc, countdown=5)
+      ```
+    </ParamField>
+
+    <ParamField path="base" type="Type[Task]" optional>
+      Custom base class for this specific task. Overrides the app-level `task_cls`.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Retry options">
+    <ParamField path="max_retries" type="int" default="3">
+      Maximum number of retries before the task is marked `FAILURE`. Set to `None` for unlimited retries.
+    </ParamField>
+
+    <ParamField path="default_retry_delay" type="float" default="180">
+      Default delay in seconds between retries (3 minutes). Overridden by the `countdown` argument of `self.retry()`.
+    </ParamField>
+
+    <ParamField path="autoretry_for" type="Tuple[Type[Exception], ...]" default="()">
+      A tuple of exception classes that should trigger an automatic retry without explicit `self.retry()` calls.
+
+      ```python
+      @app.task(autoretry_for=(requests.Timeout, requests.ConnectionError))
+      def fetch_data(url):
+          return requests.get(url).json()
+      ```
+    </ParamField>
+
+    <ParamField path="retry_kwargs" type="dict" optional>
+      Extra keyword arguments forwarded to `self.retry()` on an auto-retry, e.g., `{"countdown": 10}`.
+    </ParamField>
+
+    <ParamField path="retry_backoff" type="bool | int" default="False">
+      When `True`, use exponential backoff for retry delays. When an integer, use that value as the backoff base.
+    </ParamField>
+
+    <ParamField path="retry_backoff_max" type="int" default="600">
+      Maximum backoff delay in seconds when `retry_backoff` is enabled.
+    </ParamField>
+
+    <ParamField path="retry_jitter" type="bool" default="True">
+      Add random jitter to backoff delays to avoid thundering-herd problems.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Execution options">
+    <ParamField path="rate_limit" type="str" optional>
+      Maximum task execution rate. Formats: `"100/s"` (per second), `"100/m"` (per minute), `"100/h"` (per hour). `None` disables rate limiting.
+    </ParamField>
+
+    <ParamField path="time_limit" type="int" optional>
+      Hard wall-clock time limit in seconds. The worker process is killed if the task exceeds this limit.
+    </ParamField>
+
+    <ParamField path="soft_time_limit" type="int" optional>
+      Soft time limit in seconds. A `SoftTimeLimitExceeded` exception is raised inside the task, giving it a chance to clean up before the hard limit kills the process.
+    </ParamField>
+
+    <ParamField path="acks_late" type="bool" optional>
+      Acknowledge the task message **after** execution instead of before. Means the task may be re-executed if the worker crashes mid-run. Defaults to the `task_acks_late` setting.
+    </ParamField>
+
+    <ParamField path="track_started" type="bool" optional>
+      Report `STARTED` state when a worker begins executing the task. Defaults to the `task_track_started` setting.
+    </ParamField>
+  </Accordion>
+
+  <Accordion title="Result options">
+    <ParamField path="ignore_result" type="bool" optional>
+      Do not store the return value in the result backend. Defaults to the `task_ignore_result` setting.
+    </ParamField>
+
+    <ParamField path="store_errors_even_if_ignored" type="bool" optional>
+      Store exceptions in the backend even when `ignore_result=True`.
+    </ParamField>
+
+    <ParamField path="serializer" type="str" optional>
+      Serialization format for task arguments and results. Options: `"json"` (default), `"pickle"`, `"yaml"`, `"msgpack"`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `shared_task()`
+
+```python
+from celery import shared_task
+
+@shared_task
+def add(x, y):
+    return x + y
+```
+
+Declares a task that is not bound to a specific app instance. The task is resolved against the active app at the time it is called. Use `shared_task` in reusable Django applications and library code where the consuming project owns the `Celery` instance.
+
+`shared_task` accepts the same keyword arguments as `@app.task()`.
+
+<Note>
+  `shared_task` functions always use the **current app** at call time. If you need predictable routing or configuration, prefer `@app.task()` in application code.
+</Note>
+
+---
+
+## `send_task()`
+
+```python
+app.send_task(
+    name,
+    args=None,
+    kwargs=None,
+    countdown=None,
+    eta=None,
+    task_id=None,
+    expires=None,
+    queue=None,
+    exchange=None,
+    routing_key=None,
+    priority=None,
+    serializer=None,
+    link=None,
+    link_error=None,
+    result_cls=None,
+    **options,
+)
+```
+
+Send a task by **name** without importing the task class. Useful for cross-language workflows or when the task module is not available on the sending side.
+
+<ParamField path="name" type="str" required>
+  Fully-qualified task name (e.g., `"myproject.tasks.add"`).
+</ParamField>
+
+<ParamField path="args" type="tuple" optional>
+  Positional arguments to pass to the task.
+</ParamField>
+
+<ParamField path="kwargs" type="dict" optional>
+  Keyword arguments to pass to the task.
+</ParamField>
+
+<ParamField path="countdown" type="float" optional>
+  Seconds from now to delay execution.
+</ParamField>
+
+<ParamField path="eta" type="datetime" optional>
+  Absolute UTC datetime for when the task should execute.
+</ParamField>
+
+<ParamField path="result_cls" type="Type[AsyncResult]" optional>
+  Override the result class returned by this call.
+</ParamField>
+
+```python
+result = app.send_task(
+    "myproject.tasks.add",
+    args=(4, 8),
+    countdown=30,
+)
+print(result.get(timeout=60))  # 12
+```
+
+---
+
+## `current_app` proxy
+
+```python
+from celery import current_app
+```
+
+A thread-local proxy to the active `Celery` instance. Celery resolves it lazily so that library code can reference the app without importing it at module load time.
+
+```python
+from celery import current_app
+
+def get_broker_url():
+    return current_app.conf.broker_url
+```
+
+<Warning>
+  Do not use `current_app` at module level in task files — the proxy resolves at call time, but evaluating it during import can bind your code to the wrong app in multi-app setups.
+</Warning>
+
+---
+
+## Configuration property — `app.conf`
+
+The `conf` attribute is a `Settings` object that provides attribute-style and dict-style access to every Celery configuration value. Commonly used settings:
+
+| Setting | Default | Description |
+|---|---|---|
+| `broker_url` | `"amqp://"` | Broker connection URL |
+| `result_backend` | `None` | Result store URL |
+| `task_serializer` | `"json"` | Default serialization format |
+| `task_always_eager` | `False` | Execute tasks synchronously (testing) |
+| `task_acks_late` | `False` | Acknowledge after execution |
+| `task_time_limit` | `None` | Global hard time limit (seconds) |
+| `task_soft_time_limit` | `None` | Global soft time limit (seconds) |
+| `result_expires` | `86400` | Result TTL in seconds (1 day) |
+| `worker_concurrency` | CPU count | Number of worker processes |
+
+```python
+# Read a setting
+print(app.conf.task_serializer)
+
+# Update settings at runtime
+app.conf.update(
+    task_serializer="json",
+    accept_content=["json"],
+    result_expires=3600,
+)
+```
+
+---
+
+## Complete setup example
+
+<CodeGroup>
+  ```python celery.py
+  from celery import Celery
+
+  app = Celery("myproject")
+
+  app.config_from_object("django.conf:settings", namespace="CELERY")
+  app.autodiscover_tasks()
+  ```
+
+  ```python tasks.py
+  from .celery import app
+
+  @app.task(
+      bind=True,
+      max_retries=5,
+      default_retry_delay=60,
+      autoretry_for=(IOError,),
+      retry_backoff=True,
+  )
+  def process_file(self, file_id: int) -> dict:
+      """Download and process a file."""
+      try:
+          data = download(file_id)
+          return transform(data)
+      except TimeoutError as exc:
+          raise self.retry(exc=exc)
+  ```
+
+  ```python settings.py (Django)
+  CELERY_BROKER_URL = "redis://localhost:6379/0"
+  CELERY_RESULT_BACKEND = "redis://localhost:6379/1"
+  CELERY_TASK_SERIALIZER = "json"
+  CELERY_ACCEPT_CONTENT = ["json"]
+  CELERY_RESULT_EXPIRES = 3600
+  ```
+</CodeGroup>

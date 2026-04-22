@@ -1,80 +1,308 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Celery Quickstart: Your First Task in Minutes"
+description: "Install Celery, connect it to a Redis broker, define your first task, start a worker, and call the task — with full working code examples."
 ---
 
-## Get started in three steps
+This guide takes you from a blank environment to a running Celery worker that executes background tasks. You will install Celery, start a Redis broker, write a task, and call it — all in a single module. The whole process takes about ten minutes.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- Python 3.8 or later
+- `pip` available on your `PATH`
+- Docker (used here to start Redis; skip if you already have a broker running)
+
+## Steps
+
+<Steps>
+  <Step title="Install Celery">
+    Install the base package from PyPI. To include the Redis transport and result backend, install the `redis` extra:
+
+    <Tabs>
+      <Tab title="Redis (recommended)">
+        ```bash
+        pip install "celery[redis]"
+        ```
+      </Tab>
+      <Tab title="RabbitMQ">
+        ```bash
+        pip install "celery[rabbitmq]"
+        ```
+      </Tab>
+      <Tab title="Base package only">
+        ```bash
+        pip install celery
+        ```
+        <Note>
+          The base package includes the RabbitMQ (AMQP) transport. Install extras for other brokers.
+        </Note>
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Start a broker">
+    Celery needs a message broker to send and receive task messages. Redis is the easiest option to get running locally:
+
+    ```bash
+    docker run -d -p 6379:6379 redis
+    ```
+
+    If you prefer RabbitMQ:
+
+    ```bash
+    docker run -d -p 5672:5672 rabbitmq
+    ```
+
+    <Tip>
+      If you already have Redis or RabbitMQ running locally, skip this step and use its connection URL in the next step.
+    </Tip>
+  </Step>
+
+  <Step title="Create your first task">
+    Create a file called `tasks.py` in your project directory. This file defines the Celery application instance and one task:
+
+    ```python tasks.py
+    from celery import Celery
+
+    app = Celery('tasks', broker='redis://localhost//')
+
+    @app.task
+    def add(x, y):
+        return x + y
+    ```
+
+    The first argument to `Celery` (`'tasks'`) is the name of the current module. Celery uses this to generate task names automatically when the code runs from `__main__`. The `broker` argument tells Celery where to send messages.
+
+    <Note>
+      To use RabbitMQ instead of Redis, set `broker='pyamqp://guest@localhost//'`.
+    </Note>
+  </Step>
+
+  <Step title="Enable a result backend (optional)">
+    By default, Celery does not store task results. If you want to retrieve return values or check task status, add a `backend` argument:
+
+    ```python tasks.py
+    from celery import Celery
+
+    app = Celery(
+        'tasks',
+        broker='redis://localhost//',
+        backend='redis://localhost//',
+    )
+
+    @app.task
+    def add(x, y):
+        return x + y
+    ```
+
+    You can also use RabbitMQ (AMQP) as a result backend alongside any broker:
+
+    ```python tasks.py
+    app = Celery('tasks', backend='rpc://', broker='pyamqp://')
+    ```
+
+    <Warning>
+      Backends consume resources. You must eventually call `.get()` or `.forget()` on every `AsyncResult` instance you create, or results will accumulate and exhaust your backend storage.
+    </Warning>
+  </Step>
+
+  <Step title="Start a worker">
+    Open a terminal in the directory containing `tasks.py` and run:
+
+    ```bash
+    celery -A tasks worker --loglevel=INFO
+    ```
+
+    The `-A tasks` flag tells Celery to load the application from `tasks.py`. When the worker starts successfully, you will see a banner similar to:
+
+    ```text
+    -------------- celery@hostname v5.6.2 (recovery)
+    --- ***** -----
+    -- ******* ---- [Configuration]
+    - *** --- * --- . broker:      redis://localhost//
+    - ** ---------- . concurrency: 8 (prefork)
+    - ** ---------- . events:      OFF
+    - ** ----------
+    - *** --- * --- [Queues]
+    -- ******* ---- . celery:      exchange:celery(direct) binding:celery
+    --- ***** -----
+    ```
+
+    <Tip>
+      In production, run the worker as a daemon using `celery multi` or a process supervisor such as systemd or supervisord.
+    </Tip>
+  </Step>
+
+  <Step title="Call the task">
+    Open a second terminal (or a Python shell) in the same directory and call the task:
+
+    <Tabs>
+      <Tab title="Using .delay()">
+        ```python
+        from tasks import add
+
+        result = add.delay(4, 4)
+        ```
+
+        `.delay()` is the simplest way to send a task. It dispatches the call to the broker and returns an `AsyncResult` immediately — your code does not wait for the worker to finish.
+      </Tab>
+      <Tab title="Using .apply_async()">
+        ```python
+        from tasks import add
+
+        # Run in 10 seconds on a specific queue
+        result = add.apply_async((4, 4), queue='default', countdown=10)
+        ```
+
+        `.apply_async()` accepts execution options such as `countdown` (delay in seconds), `eta` (exact datetime), and `queue`. Use it when you need more control over how and when the task runs.
+      </Tab>
+    </Tabs>
+
+    You should see the task appear in the worker's console output:
+
+    ```text
+    [INFO/MainProcess] Received task: tasks.add[<task-id>]
+    [INFO/ForkPoolWorker-1] Task tasks.add[<task-id>] succeeded in 0.001s: 8
+    ```
+  </Step>
+
+  <Step title="Check the result">
+    Calling `.delay()` or `.apply_async()` returns an `AsyncResult` object. Use it to check the task's state and retrieve its return value:
+
+    ```python
+    from tasks import add
+
+    result = add.delay(4, 4)
+
+    # Check whether the task has finished
+    result.ready()   # False if still running, True when done
+
+    # Block until the result is available (raises TimeoutError if too slow)
+    result.get(timeout=10)   # 8
+
+    # Inspect state directly
+    result.state   # 'SUCCESS', 'FAILURE', 'PENDING', etc.
+    ```
+
+    <Note>
+      `.get()` will re-raise any exception that the task raised. To suppress propagation and handle the error yourself, pass `propagate=False`:
+
+      ```python
+      result.get(propagate=False)
+      ```
+
+      You can then access the original traceback with `result.traceback`.
+    </Note>
+  </Step>
+</Steps>
+
+## Complete working example
+
+Here is the full `tasks.py` used in this guide, with a result backend enabled:
+
+```python tasks.py
+from celery import Celery
+
+app = Celery(
+    'tasks',
+    broker='redis://localhost//',
+    backend='redis://localhost//',
+)
+
+@app.task
+def add(x, y):
+    return x + y
+```
+
+Start the worker:
+
+```bash
+celery -A tasks worker --loglevel=INFO
+```
+
+Call the task and fetch the result:
+
+```python
+from tasks import add
+
+result = add.delay(4, 4)
+print(result.get(timeout=10))  # 8
+```
+
+## Configuration
+
+For simple projects you can configure Celery directly on the `app` object. For anything beyond a single module, create a dedicated `celeryconfig.py`:
+
+<CodeGroup>
+
+```python inline configuration
+app.conf.update(
+    task_serializer='json',
+    accept_content=['json'],
+    result_serializer='json',
+    timezone='Europe/Oslo',
+    enable_utc=True,
+)
+```
+
+```python celeryconfig.py
+broker_url = 'redis://localhost//'
+result_backend = 'redis://localhost//'
+
+task_serializer = 'json'
+result_serializer = 'json'
+accept_content = ['json']
+timezone = 'Europe/Oslo'
+enable_utc = True
+```
+
+</CodeGroup>
+
+Load the configuration module in your app:
+
+```python
+app.config_from_object('celeryconfig')
+```
+
+Verify it imports without errors:
+
+```bash
+python -m celeryconfig
+```
+
+## Troubleshooting
 
 <AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
+  <Accordion title="Worker doesn't start: Permission Error on Linux">
+    On Debian/Ubuntu, `/dev/shm` may have been renamed to `/run/shm`. Create a symbolic link to fix this:
+
+    ```bash
+    sudo ln -s /run/shm /dev/shm
+    ```
+
+    If you passed `--pidfile`, `--logfile`, or `--statedb` flags, ensure those paths are readable and writable by the user running the worker.
   </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+  <Accordion title="Tasks are always in PENDING state">
+    All tasks start as `PENDING` by default (Celery does not update state on dispatch). If tasks never leave `PENDING` after completing:
 
-### Step 2: Deploy your changes
+    1. Confirm you have a result backend configured on both the client and the worker.
+    2. Check that `ignore_result` is not set to `True` on the task or in `task_ignore_result`.
+    3. Make sure no stale workers are running that lack the result backend configuration — use `--pidfile` to prevent duplicate workers.
+    4. Verify the backend URL in the client matches the one in the worker:
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
-
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
-
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
+    ```python
+    result = add.delay(4, 4)
+    print(result.backend)
+    ```
   </Accordion>
 </AccordionGroup>
-
-### Step 3: Go live
-
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Next steps" icon="arrow-right" href="/next-steps">
+    Learn canvas primitives (chains, groups, chords), task routing, periodic tasks, and remote control.
+  </Card>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Read the full overview of Celery's architecture, brokers, result backends, and framework integrations.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

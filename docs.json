@@ -1,122 +1,108 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Celery",
+  "theme": "palm",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#4c4c54",
+    "light": "#80a642",
+    "dark": "#33540d"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/de815eb4-0554-4dce-8868-640a79397f74.png",
+  "logo": {
+    "light": "https://media.brand.dev/bcd68ef8-9d1a-4ded-a66e-875802a12104.svg",
+    "dark": "https://media.brand.dev/bcd68ef8-9d1a-4ded-a66e-875802a12104.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/celery/celery"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/celery/celery"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "next-steps"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Brokers & Backends",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "brokers/rabbitmq",
+              "brokers/redis",
+              "brokers/sqs",
+              "brokers/kafka"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Core Concepts",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "guide/tasks",
+              "guide/calling",
+              "guide/canvas",
+              "guide/workers",
+              "guide/periodic-tasks"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Operations",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "guide/monitoring",
+              "guide/routing",
+              "guide/security",
+              "guide/optimizing",
+              "guide/daemonizing"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/django",
+              "integrations/testing",
+              "integrations/signals"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Core API",
             "pages": [
-              "api-reference/introduction"
+              "api/celery-app",
+              "api/tasks",
+              "api/canvas",
+              "api/results"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "CLI Reference",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/cli-worker",
+              "api/cli-beat",
+              "api/cli-control"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "api/configuration"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

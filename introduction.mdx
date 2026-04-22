@@ -1,0 +1,177 @@
+---
+title: "Introduction to Celery: Distributed Task Queue"
+description: "Learn what Celery is, how task queues work, which brokers and result backends it supports, and when to use it in your Python application."
+---
+
+Celery is an open-source distributed task queue for Python that lets you offload time-consuming work — like sending emails, processing images, or running ML inference — to background workers, keeping your application responsive. It communicates via messages over a broker, such as RabbitMQ or Redis, and can scale from a single process on one machine to a cluster spanning multiple data centers.
+
+## How it works
+
+A Celery system has three moving parts:
+
+- **Client** — your application code that creates and dispatches tasks.
+- **Broker** — the message transport (RabbitMQ, Redis, etc.) that stores and delivers task messages.
+- **Worker** — one or more processes that pull messages from the broker and execute the task code.
+
+When your client calls a task, it serializes the call into a message and sends it to the broker. A worker picks up the message, runs the function, and — if a result backend is configured — stores the return value so your client can retrieve it later.
+
+```
+Client  ──► Broker (RabbitMQ / Redis)  ──► Worker(s)
+                                               │
+                                    Result Backend (optional)
+```
+
+## The simplest Celery application
+
+```python tasks.py
+from celery import Celery
+
+app = Celery('hello', broker='amqp://guest@localhost//')
+
+@app.task
+def hello():
+    return 'hello world'
+```
+
+That is the entire application. No configuration files required. Decorate a Python function with `@app.task` and Celery handles the rest.
+
+## Supported brokers
+
+<CardGroup cols={2}>
+  <Card title="RabbitMQ" icon="rabbit">
+    Feature-complete, stable, and durable. The recommended choice for production. Supports HA through primary/replica replication.
+  </Card>
+  <Card title="Redis" icon="database">
+    Fast and easy to set up. Feature-complete for most workloads. More susceptible to data loss on abrupt termination than RabbitMQ.
+  </Card>
+  <Card title="Amazon SQS" icon="cloud">
+    Managed broker with no infrastructure to operate. Useful when you are already running on AWS.
+  </Card>
+  <Card title="Others" icon="plug">
+    Experimental transports are available, including SQLite for local development. See the broker overview for the full list.
+  </Card>
+</CardGroup>
+
+## Supported result backends
+
+Celery can store task results in a wide range of systems. Results are **disabled by default** — enable them only when you need them.
+
+<AccordionGroup>
+  <Accordion title="In-memory / message-based">
+    - **RPC** (`rpc://`) — sends results back as transient AMQP messages. Useful for development and simple deployments.
+    - **Redis** — fast reads and writes; a popular pairing with Redis-as-broker.
+  </Accordion>
+  <Accordion title="Relational databases">
+    - SQLAlchemy ORM (PostgreSQL, MySQL, SQLite, and others)
+    - Django ORM
+  </Accordion>
+  <Accordion title="Document and key-value stores">
+    - MongoDB, CouchDB, Couchbase, ArangoDB
+    - Memcached
+    - Apache Cassandra, Elasticsearch, Riak
+  </Accordion>
+  <Accordion title="Cloud storage">
+    - Amazon DynamoDB, Amazon S3
+    - Microsoft Azure Block Blob, Microsoft Azure Cosmos DB
+    - Google Cloud Storage
+  </Accordion>
+  <Accordion title="File system">
+    Results written directly to disk. Useful for shared-filesystem deployments or debugging.
+  </Accordion>
+</AccordionGroup>
+
+## Concurrency models
+
+Celery supports several concurrency pools so you can match the model to your workload:
+
+| Pool | Flag | Best for |
+|---|---|---|
+| prefork (multiprocessing) | `--pool=prefork` | CPU-bound tasks |
+| Eventlet | `--pool=eventlet` | High-concurrency I/O-bound tasks |
+| gevent | `--pool=gevent` | High-concurrency I/O-bound tasks |
+| threads | `--pool=threads` | Moderate I/O-bound tasks |
+| solo | `--pool=solo` | Debugging; single-threaded execution |
+
+## Version requirements
+
+<Info>
+Celery 5.5.x runs on **Python 3.8, 3.9, 3.10, 3.11, 3.12, and 3.13**, as well as **PyPy 3.9+ (v7.3.12+)**.
+
+If you are on an older Python version:
+- Python 3.7 → Celery 5.2 or earlier
+- Python 3.6 → Celery 5.1 or earlier
+- Python 2.7 → Celery 4.x
+</Info>
+
+<Warning>
+Celery does not officially support Microsoft Windows. Issues specific to Windows are unlikely to receive fixes.
+</Warning>
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Work-flows (Canvas)" icon="diagram-project">
+    Compose tasks into pipelines using chains, groups, and chords. Chain tasks so each result feeds the next; run groups in parallel; attach a callback with a chord.
+  </Card>
+  <Card title="Scheduling" icon="calendar">
+    Run tasks at a specific time with `countdown` or `eta`, or set up recurring jobs using simple intervals or full crontab expressions with Celery Beat.
+  </Card>
+  <Card title="Rate and time limits" icon="gauge">
+    Throttle individual task types to a maximum number of executions per second, minute, or hour. Set a hard time limit to kill runaway tasks automatically.
+  </Card>
+  <Card title="Real-time monitoring" icon="chart-line">
+    Workers emit a stream of events that built-in tools and third-party monitors (such as Flower) consume to give you live visibility into your cluster.
+  </Card>
+  <Card title="High availability" icon="shield-check">
+    Workers and clients retry automatically on connection loss. RabbitMQ and Redis support primary/replica replication for broker-level HA.
+  </Card>
+  <Card title="Resource leak protection" icon="wrench">
+    Use `--max-tasks-per-child` to recycle worker processes after a set number of tasks, preventing memory and file descriptor leaks from accumulating.
+  </Card>
+</CardGroup>
+
+## Language interoperability
+
+Celery is written in Python, but the protocol is language-agnostic. Clients exist for:
+
+- **Node.js** — [node-celery](https://github.com/mher/node-celery)
+- **PHP** — [celery-php](https://github.com/gjedeer/celery-php)
+- **Go** — [gocelery](https://github.com/gocelery/gocelery), [gopher-celery](https://github.com/marselester/gopher-celery)
+- **Rust** — [rusty-celery](https://github.com/rusty-celery/rusty-celery)
+
+If no client library exists for your language, you can also trigger Celery tasks through HTTP by exposing an endpoint and calling it from a webhook task.
+
+## Framework integrations
+
+Celery integrates with popular Python web frameworks. For Django, Celery has dedicated first-class support — see the Django integration guide. For Flask, no wrapper package is needed; you can use Celery directly.
+
+| Framework | Integration |
+|---|---|
+| Django | Built-in support — see the Django integration guide |
+| Flask | No package required |
+| Pyramid | `pyramid_celery` |
+| Tornado | `tornado-celery` |
+| Tryton | `celery_tryton` |
+| web2py | `web2py-celery` |
+
+## When to use Celery
+
+Use Celery when your application needs to:
+
+- **Defer slow work** — offload email sending, PDF generation, or third-party API calls so your web request returns immediately.
+- **Distribute load** — spread computation across multiple machines by running additional workers.
+- **Schedule recurring jobs** — replace cron scripts with Celery Beat for reliable, centrally managed periodic tasks.
+- **Process pipelines** — coordinate multi-step workflows where tasks depend on each other's output.
+
+If you only need to run a single background thread within one process and have no need for distribution, a simpler tool such as Python's `threading` or `concurrent.futures` may be sufficient.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Celery, set up Redis, write your first task, and call it — in under ten minutes.
+  </Card>
+  <Card title="Next steps" icon="arrow-right" href="/next-steps">
+    Go deeper: canvas primitives, task states, routing, remote control, and periodic tasks.
+  </Card>
+</CardGroup>

@@ -1,0 +1,350 @@
+---
+title: "Monitoring and Managing Celery Clusters"
+description: "Inspect running workers, track task events in real time, and control your cluster using Flower, celery inspect, celery control, and the events API."
+---
+
+Celery provides several tools for observing and managing a live cluster — from command-line inspection commands that work against any broker, to the Flower web UI that gives you a real-time dashboard with full remote-control capabilities. Understanding these tools lets you detect backlogs early, diagnose failures as they happen, and make configuration changes without restarting workers.
+
+## Worker inspection and control
+
+The `celery` CLI exposes two sub-command families — `inspect` (read-only) and `control` (mutating) — that communicate with workers over the broker. Every command broadcasts to all nodes by default, or you can target specific workers with `--destination`.
+
+### Inspect commands
+
+<AccordionGroup>
+  <Accordion title="inspect active — list executing tasks">
+    ```bash
+    celery -A proj inspect active
+    ```
+    Returns every task currently being executed across all workers.
+  </Accordion>
+
+  <Accordion title="inspect reserved — list prefetched tasks">
+    ```bash
+    celery -A proj inspect reserved
+    ```
+    Lists tasks that workers have already fetched from the broker but have not yet started executing. Does not include tasks with an ETA value.
+  </Accordion>
+
+  <Accordion title="inspect scheduled — list ETA/countdown tasks">
+    ```bash
+    celery -A proj inspect scheduled
+    ```
+    Lists tasks that were received with an `eta` or `countdown` argument and are waiting in the worker's local scheduler.
+  </Accordion>
+
+  <Accordion title="inspect revoked — list revoked task history">
+    ```bash
+    celery -A proj inspect revoked
+    ```
+    Shows the history of revoked task IDs held in each worker's in-memory revoke list.
+  </Accordion>
+
+  <Accordion title="inspect registered — list registered task types">
+    ```bash
+    celery -A proj inspect registered
+    ```
+    Returns the list of task classes registered on each worker.
+  </Accordion>
+
+  <Accordion title="inspect stats — show worker statistics">
+    ```bash
+    celery -A proj inspect stats
+    ```
+    Returns detailed statistics about each worker: pool configuration, broker connection info, total tasks processed, and more.
+  </Accordion>
+
+  <Accordion title="inspect query_task — look up tasks by ID">
+    ```bash
+    # Single task
+    celery -A proj inspect query_task e9f6c8f0-fec9-4ae8-a8c6-cf8c8451d4f8
+
+    # Multiple tasks
+    celery -A proj inspect query_task id1 id2 id3
+    ```
+    Any worker that has the given task ID in its reserved or active set responds with status and metadata.
+  </Accordion>
+</AccordionGroup>
+
+### Control commands
+
+<AccordionGroup>
+  <Accordion title="purge — permanently delete all queued messages">
+    ```bash
+    # Purge all configured queues
+    celery -A proj purge
+
+    # Purge specific queues
+    celery -A proj purge -Q celery,feeds,media
+
+    # Purge all queues except one
+    celery -A proj purge -X celery
+    ```
+
+    <Warning>
+      There is no undo for this operation. Messages are permanently deleted from the broker.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="control enable_events / disable_events">
+    ```bash
+    celery -A proj control enable_events
+    celery -A proj control disable_events
+    ```
+    Turns Celery event emission on or off at runtime without restarting workers.
+  </Accordion>
+
+  <Accordion title="control rate_limit — change per-task rate limits">
+    ```bash
+    celery -A proj control rate_limit myapp.tasks.process_image 10/m
+    ```
+    Changes the rate limit for a specific task type on all workers. The limit format is `number/unit` where unit is `s` (second), `m` (minute), or `h` (hour).
+  </Accordion>
+
+  <Accordion title="control time_limit — set hard and soft time limits">
+    ```bash
+    celery -A proj control time_limit myapp.tasks.process_video 300 60
+    ```
+    Sets the hard time limit (first argument, seconds) and soft time limit (second argument, seconds) for a task type.
+  </Accordion>
+
+  <Accordion title="control autoscale — adjust pool concurrency">
+    ```bash
+    celery -A proj control autoscale 10 3
+    ```
+    Sets the autoscale maximum (10) and minimum (3) concurrency for all workers.
+  </Accordion>
+</AccordionGroup>
+
+### Targeting specific workers
+
+By default, `inspect` and `control` broadcast to every worker. Use `--destination` to target one or more nodes:
+
+```bash
+celery -A proj inspect -d w1@e.com,w2@e.com reserved
+celery -A proj control -d w1@e.com,w2@e.com enable_events
+```
+
+<Tip>
+  If you are not getting a response, use `--timeout` to increase the wait time. Network latency or a heavily loaded worker may cause the default timeout to expire before the reply arrives.
+</Tip>
+
+---
+
+## Flower: real-time web monitor
+
+Flower is the recommended web-based monitor for Celery. It replaces the older `celerymon` and ncurses-based monitors and is actively maintained.
+
+### Installation and startup
+
+<Steps>
+  <Step title="Install Flower">
+    ```bash
+    pip install flower
+    ```
+  </Step>
+
+  <Step title="Start the Flower server">
+    ```bash
+    celery -A proj flower
+    ```
+    By default, Flower starts at `http://localhost:5555`.
+  </Step>
+
+  <Step title="Open the dashboard">
+    ```bash
+    open http://localhost:5555
+    ```
+  </Step>
+</Steps>
+
+You can change the port or pass the broker URL explicitly:
+
+```bash
+celery -A proj flower --port=5555
+celery --broker=amqp://guest:guest@localhost:5672// flower
+celery --broker=redis://guest:guest@localhost:6379/0 flower
+```
+
+### Flower features
+
+<CardGroup cols={2}>
+  <Card title="Real-time task monitoring" icon="chart-line">
+    Track task progress and history with live graphs and statistics. View arguments, start time, and runtime for each task.
+  </Card>
+
+  <Card title="Remote worker control" icon="sliders">
+    Shut down or restart workers, resize pools, adjust autoscale bounds, and change queue assignments — all from the browser.
+  </Card>
+
+  <Card title="HTTP API" icon="code">
+    Flower exposes a full REST API. Execute tasks, revoke them, change rate limits, and query workers programmatically.
+  </Card>
+
+  <Card title="Authentication" icon="lock">
+    Supports OpenID authentication and basic auth to restrict access to the dashboard.
+  </Card>
+</CardGroup>
+
+---
+
+## Celery events
+
+Workers emit structured events whenever something notable happens — a task is received, started, succeeds, or fails. Tools like Flower and `celery events` consume these events to build the monitoring UI.
+
+### Enabling events
+
+You can enable events at startup with the `--events` flag:
+
+```bash
+celery -A proj worker --events
+```
+
+Or enable them at runtime using the control command:
+
+```bash
+celery -A proj control enable_events
+```
+
+To automatically record when a task enters the `STARTED` state, set `task_track_started`:
+
+```python
+app.conf.task_track_started = True
+```
+
+### The celery events CLI tool
+
+`celery events` provides a curses-based terminal monitor and several utility modes:
+
+```bash
+# Interactive curses UI
+celery -A proj events
+
+# Dump all events to stdout
+celery -A proj events --dump
+
+# Capture snapshots with a camera class
+celery -A proj events --camera=myapp.DumpCam --frequency=2.0
+```
+
+---
+
+## Event reference
+
+### Task events
+
+| Event | Signature | Description |
+|---|---|---|
+| `task-sent` | `uuid, name, args, kwargs, retries, eta, expires, queue, exchange, routing_key, root_id, parent_id` | Emitted when a task message is published. Requires `task_send_sent_event = True`. |
+| `task-received` | `uuid, name, args, kwargs, retries, eta, hostname, timestamp, root_id, parent_id` | Emitted when a worker receives a task from the broker. |
+| `task-started` | `uuid, hostname, timestamp, pid` | Emitted just before the worker executes the task. |
+| `task-succeeded` | `uuid, result, runtime, hostname, timestamp` | Emitted when a task completes successfully. `runtime` is measured from dispatch to pool result handler. |
+| `task-failed` | `uuid, exception, traceback, hostname, timestamp` | Emitted when a task raises an unhandled exception. |
+| `task-retried` | `uuid, exception, traceback, hostname, timestamp` | Emitted when a task fails but will be retried. |
+| `task-revoked` | `uuid, terminated, signum, expired` | Emitted when a task is revoked. `terminated` indicates the process was killed; `expired` indicates the task TTL elapsed. |
+| `task-rejected` | `uuid, requeue` | Emitted when a worker rejects a task message, optionally requeuing it. |
+
+### Worker events
+
+| Event | Description |
+|---|---|
+| `worker-online` | The worker has connected to the broker. Carries `hostname`, `sw_ident`, `sw_ver`, `sw_sys`. |
+| `worker-heartbeat` | Sent every minute. If no heartbeat is received for 2 minutes, the worker is considered offline. Carries `active` (executing tasks) and `processed` (total tasks). |
+| `worker-offline` | The worker has disconnected from the broker. |
+
+---
+
+## Real-time event processing
+
+You can consume events programmatically using `app.events.Receiver`. This is useful for building custom alerting or integrating Celery metrics into an existing observability stack.
+
+```python
+from celery import Celery
+
+
+def my_monitor(app):
+    state = app.events.State()
+
+    def announce_failed_tasks(event):
+        state.event(event)
+        # task name is sent only with the -received event;
+        # state keeps track of it for us.
+        task = state.tasks.get(event['uuid'])
+        print('TASK FAILED: %s[%s] %s' % (
+            task.name, task.uuid, task.info(),))
+
+    with app.connection() as connection:
+        recv = app.events.Receiver(connection, handlers={
+            'task-failed': announce_failed_tasks,
+            '*': state.event,
+        })
+        recv.capture(limit=None, timeout=None, wakeup=True)
+
+
+if __name__ == '__main__':
+    app = Celery(broker='amqp://guest@localhost//')
+    my_monitor(app)
+```
+
+<Note>
+  The `wakeup=True` argument sends a signal to all workers to emit a heartbeat immediately, so your monitor sees the current state without waiting for the next scheduled heartbeat.
+</Note>
+
+### Periodic snapshots
+
+If you only need periodic snapshots rather than continuous streaming, subclass `Polaroid` from `celery.events.snapshot`:
+
+```python
+from pprint import pformat
+from celery.events.snapshot import Polaroid
+
+
+class DumpCam(Polaroid):
+    clear_after = True  # reset event_count after each flush
+
+    def on_shutter(self, state):
+        if not state.event_count:
+            return
+        print('Workers: {0}'.format(pformat(state.workers, indent=4)))
+        print('Tasks: {0}'.format(pformat(state.tasks, indent=4)))
+        print('Total: {0.event_count} events, {0.task_count} tasks'.format(state))
+```
+
+Then run it with `celery events`:
+
+```bash
+celery -A proj events -c myapp.DumpCam --frequency=2.0
+```
+
+---
+
+## Broker-level queue inspection
+
+### RabbitMQ
+
+```bash
+# Message counts per queue
+rabbitmqctl list_queues name messages messages_ready messages_unacknowledged
+
+# Consumer count per queue
+rabbitmqctl list_queues name consumers
+
+# Memory usage per queue
+rabbitmqctl list_queues name memory
+```
+
+`messages_ready` is the count of messages not yet delivered; `messages_unacknowledged` is the count in progress or reserved.
+
+### Redis
+
+```bash
+# Length of a specific queue
+redis-cli -h HOST -p PORT -n DATABASE_NUMBER llen QUEUE_NAME
+
+# All queue keys
+redis-cli -h HOST -p PORT -n DATABASE_NUMBER keys \*
+```
+
+<Note>
+  In Redis, a queue key disappears when the queue is empty (lists with no elements are automatically removed). An absent key means zero messages, not a missing queue.
+</Note>

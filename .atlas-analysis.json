@@ -1,0 +1,129 @@
+{
+  "projectType": "framework",
+  "projectName": "Celery",
+  "projectDescription": "Celery is a distributed task queue framework for Python that enables asynchronous, scheduled, and parallel task execution across multiple workers and brokers.",
+  "theme": "palm",
+  "primaryColor": "#4c4c54",
+  "lightColor": "#80a642",
+  "darkColor": "#33540d",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "next-steps"
+            ]
+          },
+          {
+            "group": "Brokers & Backends",
+            "pages": [
+              "brokers/rabbitmq",
+              "brokers/redis",
+              "brokers/sqs",
+              "brokers/kafka"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "guide/tasks",
+              "guide/calling",
+              "guide/canvas",
+              "guide/workers",
+              "guide/periodic-tasks"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "guide/monitoring",
+              "guide/routing",
+              "guide/security",
+              "guide/optimizing",
+              "guide/daemonizing"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/django",
+              "integrations/testing",
+              "integrations/signals"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/celery-app",
+              "api/tasks",
+              "api/canvas",
+              "api/results"
+            ]
+          },
+          {
+            "group": "CLI Reference",
+            "pages": [
+              "api/cli-worker",
+              "api/cli-beat",
+              "api/cli-control"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "api/configuration"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Distributed task execution across multiple workers and machines",
+    "Support for multiple message brokers: RabbitMQ, Redis, Amazon SQS, Kafka",
+    "Powerful task workflows via canvas primitives: chain, group, chord, chunks",
+    "Periodic and scheduled task execution with Celery Beat",
+    "Multiple result backends: Redis, SQLAlchemy, Django ORM, Cassandra, S3, and more",
+    "Flexible concurrency models: prefork, eventlet, gevent, threading",
+    "Real-time monitoring via events and Flower",
+    "Task retries, rate limiting, and time limits",
+    "Django integration and framework-agnostic design",
+    "Cryptographic message signing for security"
+  ],
+  "publicApiSurface": [
+    "celery.Celery",
+    "celery.Task",
+    "celery.shared_task",
+    "celery.current_app",
+    "celery.current_task",
+    "celery.signature / celery.canvas.Signature",
+    "celery.chain",
+    "celery.group",
+    "celery.chord",
+    "celery.chunks",
+    "celery.xmap",
+    "celery.xstarmap",
+    "celery.uuid",
+    "celery.result.AsyncResult",
+    "celery.result.GroupResult",
+    "celery.schedules.crontab",
+    "celery.schedules.solar",
+    "celery.signals.*",
+    "celery.exceptions.*",
+    "celery.app.control.Control",
+    "celery.beat.Scheduler",
+    "celery.bootsteps.Blueprint",
+    "celery.contrib.pytest (fixtures)",
+    "celery bin: worker, beat, events, inspect, control, purge, shell, multi"
+  ]
+}

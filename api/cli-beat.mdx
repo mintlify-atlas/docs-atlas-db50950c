@@ -1,0 +1,258 @@
+---
+title: 'celery beat — Periodic Task Scheduler CLI Reference'
+description: 'Full flag reference for the celery beat command. Schedule and dispatch periodic tasks using built-in or database-backed scheduler backends.'
+---
+
+The `celery beat` command starts the periodic task scheduler — the component responsible for sending tasks to your workers on a defined schedule. Beat reads from a schedule you define in your Celery config (via `beat_schedule`) or from an external database-backed scheduler, then enqueues the corresponding tasks at the right time. All flags documented here are verified against `celery/bin/beat.py`.
+
+<Warning>
+  Run exactly **one** `celery beat` process per cluster. Running multiple beat instances against the same broker causes duplicate task execution because each instance independently triggers every scheduled entry.
+</Warning>
+
+## Basic usage
+
+```bash
+celery -A proj beat --loglevel=INFO
+```
+
+Replace `proj` with your Celery application module or the dotted path to your `Celery` instance.
+
+## Quick-start examples
+
+<CodeGroup>
+
+```bash Default scheduler (foreground)
+celery -A proj beat --loglevel=INFO
+```
+
+```bash Custom schedule database path
+celery -A proj beat --schedule=/var/lib/celery/celerybeat-schedule --loglevel=INFO
+```
+
+```bash Background daemon
+celery -A proj beat \
+  --detach \
+  --logfile=/var/log/celery/beat.log \
+  --pidfile=/var/run/celery/beat.pid
+```
+
+```bash Database-backed scheduler (django-celery-beat)
+celery -A proj beat \
+  --scheduler=django_celery_beat.schedulers:DatabaseScheduler \
+  --loglevel=INFO
+```
+
+```bash Embedded beat inside a worker (development only)
+celery -A proj worker --beat --loglevel=INFO
+```
+
+</CodeGroup>
+
+## Beat options
+
+<ParamField path="--detach" type="boolean" default="false">
+  Detach from the terminal and run as a background daemon. Pair with `--logfile` and `--pidfile` so you can monitor and stop the process.
+</ParamField>
+
+<ParamField path="--schedule" type="string" default="celerybeat-schedule">
+  Path to the persistent schedule database file used by `PersistentScheduler`. The scheduler appends `.db` to the filename automatically when the shelve backend is used.
+
+  Short form: `-s`. Falls back to `beat_schedule_filename` from your app config when not set.
+
+  <Note>
+    This file is only used by `celery.beat.PersistentScheduler` (the default). If you switch to a database-backed scheduler, this flag has no effect.
+  </Note>
+</ParamField>
+
+<ParamField path="--scheduler" type="string" default="celery.beat:PersistentScheduler">
+  Python dotted path to the scheduler class. Beat loads this class to determine what to run and when.
+
+  Short form: `-S`. Falls back to `beat_scheduler` from your app config when not set.
+</ParamField>
+
+<ParamField path="--max-interval" type="integer">
+  Maximum number of seconds beat sleeps between scheduling iterations. Lower values make beat more responsive to schedule changes but increase broker traffic. Defaults to `beat_max_loop_interval` from your app config (which itself defaults to `0`, letting the scheduler choose).
+</ParamField>
+
+<ParamField path="--loglevel" type="string" default="WARNING">
+  Logging verbosity. Accepted values (case-insensitive): `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`.
+
+  Short form: `-l`.
+</ParamField>
+
+## Daemon options (shared with all daemon commands)
+
+<ParamField path="--logfile" type="string">
+  Path to write beat log output. When not set, logs go to standard output.
+</ParamField>
+
+<ParamField path="--pidfile" type="string">
+  Write the beat process PID to this file. Required when using `--detach` if you want to send signals to stop the daemon later.
+</ParamField>
+
+<ParamField path="--uid" type="string">
+  Drop privileges to this OS user after startup.
+</ParamField>
+
+<ParamField path="--gid" type="string">
+  Drop privileges to this OS group after startup.
+</ParamField>
+
+<ParamField path="--umask" type="string">
+  File creation mask (octal) for the daemon process.
+</ParamField>
+
+<ParamField path="--workdir" type="string">
+  Change to this directory before starting.
+</ParamField>
+
+## Global options (apply to all subcommands)
+
+<ParamField path="-A / --app" type="string" required>
+  Dotted path to the Celery application instance. Examples: `proj`, `proj.celery`, `proj.celery:app`.
+
+  Environment variable: `CELERY_APP`.
+</ParamField>
+
+<ParamField path="-b / --broker" type="string">
+  Broker URL, overriding `broker_url` from your config.
+
+  Environment variable: `CELERY_BROKER_URL`.
+</ParamField>
+
+## Scheduler backends
+
+<CardGroup cols={2}>
+  <Card title="PersistentScheduler" icon="database">
+    **Default.** Stores the schedule in a local shelve file (`celerybeat-schedule`). Works out of the box with no additional dependencies. Use `--schedule` to control the file location.
+
+    ```python
+    # celeryconfig.py
+    beat_scheduler = 'celery.beat:PersistentScheduler'
+    beat_schedule_filename = '/var/lib/celery/celerybeat-schedule'
+    ```
+  </Card>
+  <Card title="DatabaseScheduler" icon="table">
+    **django-celery-beat.** Persists and manages schedules in your Django database. Enables you to add, modify, and remove scheduled tasks at runtime without restarting beat.
+
+    ```bash
+    pip install django-celery-beat
+    ```
+
+    ```python
+    # settings.py (Django)
+    CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
+    ```
+  </Card>
+</CardGroup>
+
+## Defining schedules in config
+
+You define your periodic tasks in `beat_schedule` inside your Celery config or `celeryconfig.py`:
+
+<Tabs>
+  <Tab title="Crontab schedule">
+    ```python
+    from celery.schedules import crontab
+
+    app.conf.beat_schedule = {
+        'run-every-monday-morning': {
+            'task': 'proj.tasks.weekly_report',
+            'schedule': crontab(hour=7, minute=30, day_of_week=1),
+        },
+    }
+    ```
+  </Tab>
+  <Tab title="Interval schedule">
+    ```python
+    from datetime import timedelta
+
+    app.conf.beat_schedule = {
+        'add-every-30-seconds': {
+            'task': 'proj.tasks.add',
+            'schedule': timedelta(seconds=30),
+            'args': (16, 16),
+        },
+    }
+    ```
+  </Tab>
+  <Tab title="Solar schedule">
+    ```python
+    from celery.schedules import solar
+
+    app.conf.beat_schedule = {
+        'run-at-sunrise': {
+            'task': 'proj.tasks.sunrise_task',
+            'schedule': solar('sunrise', -37.81753, 144.96715),
+        },
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Running beat in production
+
+<AccordionGroup>
+  <Accordion title="Systemd service unit">
+    Create `/etc/systemd/system/celery-beat.service`:
+
+    ```ini
+    [Unit]
+    Description=Celery Beat Service
+    After=network.target
+
+    [Service]
+    Type=simple
+    User=celery
+    WorkingDirectory=/opt/myapp
+    ExecStart=celery -A proj beat \
+        --loglevel=INFO \
+        --schedule=/var/lib/celery/celerybeat-schedule \
+        --pidfile=/var/run/celery/beat.pid
+    Restart=on-failure
+    RestartSec=10
+
+    [Install]
+    WantedBy=multi-user.target
+    ```
+
+    ```bash
+    systemctl daemon-reload
+    systemctl enable celery-beat
+    systemctl start celery-beat
+    ```
+  </Accordion>
+
+  <Accordion title="Docker / Kubernetes">
+    Run beat as a separate container or pod alongside your workers:
+
+    ```bash
+    # Dockerfile CMD or docker-compose command
+    celery -A proj beat \
+      --loglevel=INFO \
+      --scheduler=django_celery_beat.schedulers:DatabaseScheduler
+    ```
+
+    Set `restart: always` (Docker Compose) or a `restartPolicy: Always` (Kubernetes) to ensure beat stays running.
+  </Accordion>
+
+  <Accordion title="Embedded beat for development">
+    During local development on a single machine, you can run beat inside the worker process to avoid starting a second terminal session:
+
+    ```bash
+    celery -A proj worker --beat --loglevel=DEBUG
+    ```
+
+    <Warning>
+      Never use `--beat` embedded mode in production with more than one worker process. Only one beat scheduler must be active at a time.
+    </Warning>
+  </Accordion>
+</AccordionGroup>
+
+## Environment variables
+
+| Variable | Description |
+|----------|-------------|
+| `CELERY_APP` | Default application module (same as `-A`) |
+| `CELERY_BROKER_URL` | Broker connection URL (same as `-b`) |
+| `CELERY_CONFIG_MODULE` | Python config module path |

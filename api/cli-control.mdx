@@ -1,0 +1,359 @@
+---
+title: 'celery inspect & control — Remote Worker Control CLI'
+description: 'Command reference for celery inspect and celery control. Query running worker state, revoke tasks, adjust rate limits, and manage worker pools at runtime.'
+---
+
+Celery exposes two remote management commands — `celery inspect` and `celery control` — that let you query and modify live workers without restarting them. Both commands send a message to workers over the broker and print replies. `inspect` commands are read-only; `control` commands change worker state. All commands documented here are verified against `celery/bin/control.py`.
+
+<Note>
+  Remote control requires a broker that supports broadcast messaging. It works with RabbitMQ (AMQP) and Redis for both `inspect` and `control`. MongoDB is additionally supported for `control` commands. SQS does not support remote control.
+</Note>
+
+## Command structure
+
+```bash
+celery -A proj inspect <command> [args]
+celery -A proj control  <command> [args]
+```
+
+Use `--list` to print every available command for each group:
+
+```bash
+celery -A proj inspect --list
+celery -A proj control  --list
+```
+
+## Common flags
+
+These flags apply to both `inspect` and `control`:
+
+<ParamField path="--timeout" type="float" default="1.0">
+  Seconds to wait for worker replies before giving up. Increase this value on slow networks or when targeting many workers.
+
+  Short form: `-t`.
+</ParamField>
+
+<ParamField path="--destination" type="string" placeholder="w1@host,w2@host">
+  Comma-separated list of worker node names to target. When omitted, the broadcast reaches **all** workers connected to the broker.
+
+  Short form: `-d`.
+</ParamField>
+
+<ParamField path="--json" type="boolean" default="false">
+  Output replies as JSON. Useful when piping results to `jq` or other tooling.
+
+  Short form: `-j`.
+</ParamField>
+
+## inspect commands
+
+`celery inspect` sends read-only queries to running workers and returns the results.
+
+### active
+
+Show the tasks currently being executed by each worker.
+
+```bash
+celery -A proj inspect active
+celery -A proj inspect active --destination=w1@host --timeout=5
+```
+
+Returns a list of task dictionaries including task id, name, args, kwargs, and arrival time.
+
+---
+
+### reserved
+
+Show tasks that have been fetched from the broker but are not yet executing (they are waiting in the worker's internal queue).
+
+```bash
+celery -A proj inspect reserved
+```
+
+---
+
+### scheduled
+
+Show ETA tasks and countdown tasks that the worker has scheduled for future execution.
+
+```bash
+celery -A proj inspect scheduled
+```
+
+---
+
+### registered
+
+List all task types (by name) that the worker has imported and registered.
+
+```bash
+celery -A proj inspect registered
+```
+
+Use this to confirm that your task modules loaded correctly on a remote worker.
+
+---
+
+### stats
+
+Return a detailed statistics snapshot for each worker including pool configuration, total task counts by state, broker connection details, and process info.
+
+```bash
+celery -A proj inspect stats
+celery -A proj inspect stats --json | jq '.[0] | keys'
+```
+
+---
+
+### ping
+
+Send a ping to workers and verify they are alive. Replies with `{'ok': 'pong'}` from each live worker.
+
+```bash
+celery -A proj inspect ping
+celery -A proj inspect ping --destination=w1@host --timeout=3
+```
+
+Use this as a liveness check in deployment scripts or health probes.
+
+---
+
+### report
+
+Request each worker to generate a bug-report bundle (Celery version, platform info, installed packages) useful for troubleshooting.
+
+```bash
+celery -A proj inspect report
+```
+
+## control commands
+
+`celery control` sends commands that modify live worker behaviour. Each command waits for a reply confirming the change was applied.
+
+### purge
+
+Discard **all** tasks currently waiting in the broker queues before they are delivered to workers.
+
+```bash
+celery -A proj control purge
+```
+
+<Warning>
+  `purge` deletes all pending messages across every queue your workers consume. This action is irreversible. Running tasks are not affected.
+</Warning>
+
+---
+
+### revoke
+
+Prevent a specific task from running. If the task has already started, you can optionally terminate the worker process executing it.
+
+```bash
+# Revoke by task ID (prevents it from starting)
+celery -A proj control revoke <task_id>
+
+# Revoke and kill the process if already running
+celery -A proj control revoke <task_id> --terminate
+```
+
+<Tabs>
+  <Tab title="Revoke by ID">
+    ```bash
+    celery -A proj control revoke d9078da5-9915-40a0-bfa1-392c7bde42ed
+    ```
+  </Tab>
+  <Tab title="Revoke with termination">
+    ```bash
+    celery -A proj control revoke d9078da5-9915-40a0-bfa1-392c7bde42ed --terminate
+    ```
+
+    <Warning>
+      `--terminate` sends `SIGTERM` to the worker child process. The task cannot clean up when terminated this way.
+    </Warning>
+  </Tab>
+  <Tab title="Revoke on specific workers">
+    ```bash
+    celery -A proj control revoke d9078da5-9915-40a0-bfa1-392c7bde42ed \
+      --destination=w1@host,w2@host
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### rate_limit
+
+Adjust the rate limit for a specific task type on running workers. The limit applies to each individual worker, not the cluster as a whole.
+
+```bash
+celery -A proj control rate_limit <task_name> <rate>
+```
+
+Rate format follows the same conventions as `task_default_rate_limit`:
+
+| Format | Meaning |
+|--------|---------|
+| `10/s` | 10 tasks per second |
+| `100/m` | 100 tasks per minute |
+| `1000/h` | 1000 tasks per hour |
+| `0` | Disable rate limiting |
+
+```bash
+# Limit the email task to 100 per minute
+celery -A proj control rate_limit proj.tasks.send_email 100/m
+
+# Remove the rate limit on the import task
+celery -A proj control rate_limit proj.tasks.import_data 0
+```
+
+---
+
+### time_limit
+
+Set new soft and hard time limits (in seconds) for a task type on running workers, overriding the values from config.
+
+```bash
+celery -A proj control time_limit <task_name> <soft_seconds> <hard_seconds>
+```
+
+```bash
+# Give the report task 60 s soft / 120 s hard
+celery -A proj control time_limit proj.tasks.generate_report 60 120
+```
+
+<Note>
+  Time limits set via `control time_limit` apply only to the currently running workers and are not persisted. They revert to config values when workers restart.
+</Note>
+
+---
+
+### autoscale
+
+Adjust the autoscaler bounds on running workers without restarting them.
+
+```bash
+celery -A proj control autoscale <max> <min>
+```
+
+```bash
+# Allow up to 20 workers, keep at least 5
+celery -A proj control autoscale 20 5
+
+# Target a specific worker
+celery -A proj control autoscale 10 2 --destination=w1@host
+```
+
+---
+
+### pool_grow / pool_shrink
+
+Manually increase or decrease the number of worker pool processes by a fixed amount.
+
+```bash
+# Add 2 worker processes
+celery -A proj control pool_grow 2
+
+# Remove 1 worker process
+celery -A proj control pool_shrink 1
+```
+
+---
+
+### shutdown
+
+Send a graceful shutdown signal to one or more workers. In-flight tasks are allowed to complete before the worker exits.
+
+```bash
+# Shut down all workers
+celery -A proj control shutdown
+
+# Shut down a specific worker
+celery -A proj control shutdown --destination=w1@host
+```
+
+---
+
+### enable_events / disable_events
+
+Toggle task event emission at runtime, without restarting workers.
+
+```bash
+celery -A proj control enable_events
+celery -A proj control disable_events
+```
+
+## celery status
+
+`celery status` is a convenience alias that pings all workers and reports how many are online. It uses the same underlying `inspect ping` mechanism.
+
+```bash
+celery -A proj status
+celery -A proj status --timeout=5
+```
+
+```text
+w1@host: OK
+w2@host: OK
+
+2 nodes online.
+```
+
+## Practical recipes
+
+<AccordionGroup>
+  <Accordion title="Health check in CI / deployment scripts">
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+
+    echo "Waiting for workers..."
+    celery -A proj inspect ping --timeout=10 --json | \
+      python -c "import sys, json; nodes = json.load(sys.stdin); \
+                 print(f'{len(nodes)} worker(s) online'); \
+                 sys.exit(0 if nodes else 1)"
+    ```
+  </Accordion>
+
+  <Accordion title="Drain queues before a deploy">
+    ```bash
+    # Stop accepting new work, let in-flight tasks finish
+    celery -A proj control shutdown --destination=w-staging@host
+
+    # Verify queues are empty
+    celery -A proj inspect reserved
+    celery -A proj inspect active
+    ```
+  </Accordion>
+
+  <Accordion title="Emergency rate-limiting a runaway task">
+    ```bash
+    # Immediately cap the task to 1 per minute on all workers
+    celery -A proj control rate_limit myapp.tasks.heavy_job 1/m
+
+    # Once the incident is resolved, restore normal limits
+    celery -A proj control rate_limit myapp.tasks.heavy_job 0
+    ```
+  </Accordion>
+
+  <Accordion title="Revoking all tasks by task name (Python)">
+    To revoke all pending tasks of a given type, use the Python API to collect task IDs first:
+
+    ```python
+    from celery import current_app
+
+    inspect = current_app.control.inspect()
+    reserved = inspect.reserved() or {}
+    scheduled = inspect.scheduled() or {}
+
+    ids_to_revoke = [
+        task['id']
+        for worker_tasks in {**reserved, **scheduled}.values()
+        for task in worker_tasks
+        if task['name'] == 'myapp.tasks.slow_job'
+    ]
+
+    current_app.control.revoke(ids_to_revoke, terminate=False)
+    print(f'Revoked {len(ids_to_revoke)} tasks')
+    ```
+  </Accordion>
+</AccordionGroup>

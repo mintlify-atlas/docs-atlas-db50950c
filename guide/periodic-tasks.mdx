@@ -1,0 +1,323 @@
+---
+title: "Periodic Tasks with Celery Beat Scheduler"
+description: "Schedule recurring tasks with Celery Beat using interval, crontab, and solar schedules. Set beat_schedule, manage timezones, and use database-backed schedulers."
+---
+
+`celery beat` is Celery's built-in task scheduler. It runs as a separate process that kicks off tasks at regular intervals, which are then picked up and executed by your normal Celery workers. Because Beat is a single process managing the schedule, you only ever run one instance of it — running multiple Beat processes against the same schedule would produce duplicate task executions.
+
+## Starting Beat
+
+Run Beat as a standalone process alongside your workers:
+
+```bash
+celery -A proj beat
+```
+
+Beat stores the last run time of each task in a local `shelve` database file (`celerybeat-schedule` by default). Specify a different path with `-s`:
+
+```bash
+celery -A proj beat -s /home/celery/var/run/celerybeat-schedule
+```
+
+<Note>
+You can embed Beat inside a worker process with the `-B` flag (`celery -A proj worker -B`), which is convenient during development. This is not recommended for production because it limits horizontal scalability and makes the scheduler a single point of failure tied to a worker process.
+</Note>
+
+## Defining periodic tasks
+
+### Using `beat_schedule`
+
+Define your schedule directly in app configuration using the `beat_schedule` dictionary:
+
+```python
+from celery import Celery
+from celery.schedules import crontab
+
+app = Celery()
+
+app.conf.beat_schedule = {
+    'add-every-30-seconds': {
+        'task': 'tasks.add',
+        'schedule': 30.0,
+        'args': (16, 16),
+    },
+}
+app.conf.timezone = 'UTC'
+```
+
+Each entry in `beat_schedule` is a dict with these fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `task` | `str` | Registered task name (e.g. `'tasks.add'`) |
+| `schedule` | `int`, `float`, `timedelta`, `crontab`, `solar` | How often to run |
+| `args` | `list` or `tuple` | Positional arguments |
+| `kwargs` | `dict` | Keyword arguments |
+| `options` | `dict` | `apply_async` options (`queue`, `expires`, etc.) |
+| `relative` | `bool` | If `True`, `timedelta` intervals are clock-aligned |
+
+### Using `add_periodic_task`
+
+Register periodic tasks programmatically from the `on_after_configure` signal so that task signatures are not evaluated at import time:
+
+```python
+from celery import Celery
+from celery.schedules import crontab
+
+app = Celery()
+
+@app.on_after_configure.connect
+def setup_periodic_tasks(sender: Celery, **kwargs):
+    # Every 10 seconds
+    sender.add_periodic_task(10.0, test.s('hello'), name='add every 10')
+
+    # Every 30 seconds (different name prevents overwriting the entry above)
+    sender.add_periodic_task(30.0, test.s('hello'), name='add every 30')
+
+    # Every 30 seconds with a 10-second expiry window
+    sender.add_periodic_task(30.0, test.s('world'), expires=10)
+
+    # Every Monday at 7:30 am
+    sender.add_periodic_task(
+        crontab(hour=7, minute=30, day_of_week=1),
+        test.s('Happy Mondays!'),
+    )
+
+@app.task
+def test(arg):
+    print(arg)
+```
+
+<Note>
+Use `on_after_configure` when your tasks are defined in the same module as the app. If your tasks live in a separate `tasks.py` discovered via `autodiscover_tasks`, use `on_after_finalize` instead to ensure the tasks are registered before the signal fires.
+</Note>
+
+## Schedule types
+
+### Interval schedules
+
+Use a plain number (seconds) or `timedelta` for simple repeating intervals:
+
+```python
+from datetime import timedelta
+
+app.conf.beat_schedule = {
+    'run-every-minute': {
+        'task': 'tasks.heartbeat',
+        'schedule': 60.0,
+    },
+    'run-every-hour': {
+        'task': 'tasks.hourly_report',
+        'schedule': timedelta(hours=1),
+    },
+    'run-every-day': {
+        'task': 'tasks.daily_cleanup',
+        'schedule': timedelta(days=1),
+    },
+}
+```
+
+### Crontab schedules
+
+Use `crontab` for precise time-of-day and day-of-week control:
+
+```python
+from celery.schedules import crontab
+
+app.conf.beat_schedule = {
+    'add-every-monday-morning': {
+        'task': 'tasks.add',
+        'schedule': crontab(hour=7, minute=30, day_of_week=1),
+        'args': (16, 16),
+    },
+}
+```
+
+`crontab` accepts `minute`, `hour`, `day_of_week`, `day_of_month`, and `month_of_year`. All fields default to `*` (every). Fields accept integers, comma-separated values, ranges (`1-5`), and step expressions (`*/15`):
+
+<AccordionGroup>
+  <Accordion title="Every minute and every N minutes">
+    ```python
+    crontab()                    # every minute
+    crontab(minute='*/15')       # every 15 minutes
+    crontab(minute='*/10',
+            hour='3,17,22',
+            day_of_week='thu,fri')  # every 10 min, 3am/5pm/10pm, Thu & Fri only
+    ```
+  </Accordion>
+
+  <Accordion title="Hourly and multi-hour">
+    ```python
+    crontab(minute=0, hour=0)         # daily at midnight
+    crontab(minute=0, hour='*/3')     # every 3 hours (midnight, 3am, 6am, ...)
+    crontab(minute=0, hour='0,3,6,9,12,15,18,21')  # same, explicit
+    crontab(minute=0, hour='*/2,*/3') # every even hour + every hour divisible by 3
+    ```
+  </Accordion>
+
+  <Accordion title="Weekly and daily">
+    ```python
+    crontab(day_of_week='sunday')     # every minute on Sundays (!)
+    crontab(minute=0, hour=7,
+            day_of_week=1)            # Mondays at 7:00 am
+    ```
+  </Accordion>
+
+  <Accordion title="Monthly and yearly">
+    ```python
+    crontab(0, 0, day_of_month='2')           # 2nd of every month at midnight
+    crontab(0, 0, day_of_month='2-30/2')      # every even-numbered day
+    crontab(0, 0, day_of_month='1-7,15-21')   # 1st and 3rd weeks
+    crontab(0, 0, day_of_month='11',
+            month_of_year='5')                # May 11th every year
+    crontab(0, 0, month_of_year='*/3')        # first day of each quarter
+    ```
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+Like standard `cron`, Beat tasks can overlap if the previous execution takes longer than the interval. Use a distributed locking strategy (e.g. a Redis lock) inside the task when overlap is not acceptable.
+</Warning>
+
+## Solar schedules
+
+Use `solar` to schedule tasks relative to sunrise, sunset, dawn, or dusk at a specific geographic location:
+
+```python
+from celery.schedules import solar
+
+app.conf.beat_schedule = {
+    'add-at-melbourne-sunset': {
+        'task': 'tasks.add',
+        'schedule': solar('sunset', -37.81753, 144.96715),
+        'args': (16, 16),
+    },
+}
+```
+
+`solar(event, latitude, longitude)` — latitude and longitude follow the standard sign convention:
+
+| Sign | Argument | Direction |
+|---|---|---|
+| `+` | latitude | North |
+| `-` | latitude | South |
+| `+` | longitude | East |
+| `-` | longitude | West |
+
+Available solar events:
+
+| Event | Description |
+|---|---|
+| `sunrise` | Upper edge of sun appears on the eastern horizon |
+| `sunset` | Trailing edge of sun disappears on the western horizon |
+| `solar_noon` | Sun is at its highest point (runs every day, even in polar regions) |
+| `dawn_civil` | Sun is 6° below the horizon — outdoor activities can begin |
+| `dawn_nautical` | Sun is 12° below the horizon — horizon visible at sea |
+| `dawn_astronomical` | Sun is 18° below the horizon — sky no longer fully dark |
+| `dusk_civil` | Sun is 6° below the horizon — end of civil twilight |
+| `dusk_nautical` | Sun is 12° below the horizon |
+| `dusk_astronomical` | Sun is 18° below the horizon — sky completely dark |
+
+All solar events are calculated in UTC and are unaffected by the `timezone` setting. In polar regions where the sun may not rise or set, those events are skipped for that day.
+
+## Timezone configuration
+
+Beat uses UTC by default. Configure a different timezone with the `timezone` setting:
+
+```python
+app.conf.timezone = 'Europe/London'
+```
+
+Or add it to your configuration module:
+
+```python
+# celeryconfig.py
+timezone = 'America/New_York'
+```
+
+<Tip>
+The default `PersistentScheduler` detects timezone changes automatically and resets its schedule. If you use a custom database-backed scheduler, you may need to reset the schedule manually after changing timezones.
+</Tip>
+
+## Database-backed scheduler (django-celery-beat)
+
+The default scheduler persists state to a local `shelve` file. For dynamic schedules you can manage at runtime via an admin UI, use `django-celery-beat`:
+
+<Steps>
+  <Step title="Install the package">
+    ```bash
+    pip install django-celery-beat
+    ```
+  </Step>
+  <Step title="Add to INSTALLED_APPS">
+    ```python
+    INSTALLED_APPS = (
+        ...,
+        'django_celery_beat',
+    )
+    ```
+  </Step>
+  <Step title="Run migrations">
+    ```bash
+    python manage.py migrate
+    ```
+  </Step>
+  <Step title="Start Beat with the database scheduler">
+    ```bash
+    celery -A proj beat -l INFO \
+        --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    ```
+
+    Or set it permanently in configuration:
+
+    ```python
+    app.conf.beat_scheduler = 'django_celery_beat.schedulers:DatabaseScheduler'
+    ```
+  </Step>
+  <Step title="Manage tasks in Django Admin">
+    Visit `/admin/` to create, edit, and disable periodic tasks through the Django admin interface without restarting Beat.
+  </Step>
+</Steps>
+
+## Complete configuration example
+
+```python
+from celery import Celery
+from celery.schedules import crontab, solar
+from datetime import timedelta
+
+app = Celery('proj', broker='redis://localhost/0')
+
+app.conf.timezone = 'UTC'
+app.conf.beat_schedule = {
+    # Simple interval: every 30 seconds
+    'add-every-30-seconds': {
+        'task': 'tasks.add',
+        'schedule': 30.0,
+        'args': (16, 16),
+    },
+    # Crontab: every day at midnight
+    'midnight-cleanup': {
+        'task': 'tasks.cleanup',
+        'schedule': crontab(minute=0, hour=0),
+    },
+    # Crontab: every Monday at 7:30 am
+    'weekly-report': {
+        'task': 'tasks.send_weekly_report',
+        'schedule': crontab(hour=7, minute=30, day_of_week=1),
+        'options': {'queue': 'reports'},
+    },
+    # Solar: sunset in Melbourne, Australia
+    'sunset-notification': {
+        'task': 'tasks.send_sunset_alert',
+        'schedule': solar('sunset', -37.81753, 144.96715),
+    },
+    # timedelta with execution options
+    'hourly-sync': {
+        'task': 'tasks.sync_data',
+        'schedule': timedelta(hours=1),
+        'kwargs': {'source': 'primary'},
+        'options': {'expires': 3500},
+    },
+}
+```

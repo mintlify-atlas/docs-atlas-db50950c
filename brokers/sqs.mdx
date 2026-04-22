@@ -1,0 +1,246 @@
+---
+title: 'Amazon SQS Broker Setup and Configuration for Celery'
+description: 'Connect Celery to Amazon SQS with IAM credentials, FIFO queues, predefined queues, back-off policies, and STS role authentication for AWS deployments.'
+---
+
+Amazon SQS is a fully managed message queue service that requires no server provisioning or maintenance. It integrates naturally into AWS-native architectures and handles scaling automatically, making it a compelling broker choice when your workers already run on EC2, ECS, or Lambda. Unlike RabbitMQ and Redis, SQS has no result backend support — you must pair it with a separate backend such as Redis, DynamoDB, or a database.
+
+## Installation
+
+Install the SQS transport extras:
+
+```bash
+pip install "celery[sqs]"
+```
+
+This installs `kombu` with the `boto3` dependency required to communicate with AWS.
+
+## Credential configuration
+
+You have three options for providing AWS credentials to Celery:
+
+<Tabs>
+  <Tab title="Broker URL (explicit)">
+    Embed credentials directly in the broker URL. URL-encode the values using `safequote` to handle special characters:
+
+    ```python celeryconfig.py
+    from kombu.utils.url import safequote
+
+    aws_access_key = safequote("ABCDEFGHIJKLMNOPQRST")
+    aws_secret_key = safequote("ZYXK7NiynG/TogH8Nj+P9nlE73sq3")
+
+    broker_url = "sqs://{aws_access_key}:{aws_secret_key}@".format(
+        aws_access_key=aws_access_key,
+        aws_secret_key=aws_secret_key,
+    )
+    ```
+
+    The trailing `@` is required. The URL format is:
+
+    ```text
+    sqs://aws_access_key_id:aws_secret_access_key@
+    ```
+
+    <Warning>
+      Do not use embedded credentials with Django's `DEBUG = True`. In debug mode, Django exposes environment variables and request details that can leak your AWS access and secret keys to the internet. Disable debug mode in deployed applications or use environment variables instead.
+    </Warning>
+  </Tab>
+  <Tab title="Environment variables">
+    Set the standard AWS environment variables and use a minimal broker URL:
+
+    ```bash
+    export AWS_ACCESS_KEY_ID=ABCDEFGHIJKLMNOPQRST
+    export AWS_SECRET_ACCESS_KEY=ZYXK7NiynG/TogH8Nj+P9nlE73sq3
+    ```
+
+    ```python celeryconfig.py
+    broker_url = 'sqs://'
+    ```
+  </Tab>
+  <Tab title="IAM instance role">
+    If your workers run on EC2 or ECS with an IAM instance role attached, Celery retrieves temporary credentials from the instance metadata endpoint automatically:
+
+    ```python celeryconfig.py
+    broker_url = 'sqs://'
+    ```
+
+    No additional credential configuration is needed. This is the recommended approach for production AWS deployments.
+  </Tab>
+</Tabs>
+
+## Region configuration
+
+The default region is `us-east-1`. Override it in `broker_transport_options`:
+
+```python celeryconfig.py
+broker_transport_options = {'region': 'eu-west-1'}
+```
+
+## Visibility timeout
+
+The visibility timeout defines how long SQS waits for a worker acknowledgement before redelivering the task to another worker. The default is **30 minutes**. The maximum supported by AWS is 12 hours.
+
+```python celeryconfig.py
+broker_transport_options = {'visibility_timeout': 3600}  # 1 hour
+```
+
+<Warning>
+  If a task's execution time (or ETA delay) exceeds the visibility timeout, SQS will redeliver the task and it will execute again — potentially in an infinite loop. Set the visibility timeout to be at least as long as your longest ETA or retry delay.
+
+  Periodic tasks are not affected by visibility timeout.
+</Warning>
+
+## Polling and long polling
+
+SQS long polling is enabled by default with a `WaitTimeSeconds` of 10 seconds, which reduces the number of empty API calls and lowers cost.
+
+```python celeryconfig.py
+# Long polling wait time (0–20 seconds)
+broker_transport_options = {'wait_time_seconds': 15}
+```
+
+The polling interval controls how long the worker sleeps between unsuccessful polls:
+
+```python celeryconfig.py
+broker_transport_options = {'polling_interval': 0.3}  # seconds
+```
+
+<Tip>
+  Increasing the polling interval reduces AWS API call costs. Very short polling intervals (sub-millisecond) cause busy loops with high CPU usage. If you need low-latency, sub-millisecond scheduling, consider RabbitMQ or Redis instead.
+</Tip>
+
+## Queue name prefix
+
+To isolate Celery queues from other services sharing the same SQS account:
+
+```python celeryconfig.py
+broker_transport_options = {'queue_name_prefix': 'celery-'}
+```
+
+## Predefined queues
+
+If you want Celery to use existing SQS queues without ever listing, creating, or deleting queues, use `predefined_queues`. This is useful in environments where IAM policies restrict queue management operations:
+
+```python celeryconfig.py
+import os
+from kombu.utils.url import safequote
+from celery import Celery
+
+AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
+AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
+
+# URL-encode ONLY for the broker URL
+broker_url = "sqs://{}:{}@".format(
+    safequote(AWS_ACCESS_KEY_ID),
+    safequote(AWS_SECRET_ACCESS_KEY),
+)
+
+app = Celery("tasks", broker=broker_url)
+app.conf.broker_transport_options = {
+    "region": "us-east-1",
+    "predefined_queues": {
+        "my-queue": {
+            "url": "https://sqs.us-east-1.amazonaws.com/123456/my-queue",
+            # Use RAW (not URL-encoded) credentials here
+            "access_key_id": AWS_ACCESS_KEY_ID,
+            "secret_access_key": AWS_SECRET_ACCESS_KEY,
+        },
+    },
+}
+```
+
+<Warning>
+  Do **not** URL-encode credentials inside `predefined_queues`. URL encoding applies only to credentials embedded in the broker URL string. Using `safequote` values in `predefined_queues` causes AWS signature mismatch errors: *"The request signature we calculated does not match the signature you provided."*
+
+  When using `predefined_queues`, configure the visibility timeout in the SQS queue settings in AWS — the `visibility_timeout` transport option has no effect on predefined queues.
+</Warning>
+
+## Back-off policy
+
+You can configure per-task exponential back-off using SQS's visibility timeout mechanism. SQS tracks the number of receive attempts via the `ApproximateReceiveCount` attribute. The back-off policy maps attempt number to delay in seconds:
+
+```python celeryconfig.py
+broker_transport_options = {
+    'predefined_queues': {
+        'my-q': {
+            'url': 'https://ap-southeast-2.queue.amazonaws.com/123456/my-q',
+            'access_key_id': 'xxx',
+            'secret_access_key': 'xxx',
+            'backoff_policy': {1: 10, 2: 20, 3: 40, 4: 80, 5: 320, 6: 640},
+            'backoff_tasks': ['svc.tasks.tasks.task1'],
+        }
+    }
+}
+```
+
+| Attempt | Delay |
+|---------|-------|
+| 2nd | 20 seconds |
+| 3rd | 40 seconds |
+| 4th | 80 seconds |
+| 5th | 320 seconds |
+| 6th | 640 seconds |
+
+## STS role authentication
+
+For cross-account access or temporary credential workflows, Celery supports AWS STS:
+
+```python celeryconfig.py
+broker_transport_options = {
+    'predefined_queues': {
+        'my-q': {
+            'url': 'https://ap-southeast-2.queue.amazonaws.com/123456/my-q',
+            'access_key_id': 'xxx',
+            'secret_access_key': 'xxx',
+        }
+    },
+    'sts_role_arn': 'arn:aws:iam::123456789012:role/STSTest',  # optional
+    'sts_token_timeout': 900,  # seconds, minimum 900
+}
+```
+
+After `sts_token_timeout` seconds, Celery automatically refreshes the STS token.
+
+## FIFO queues
+
+SQS FIFO queues guarantee message ordering and exactly-once processing within a 5-minute deduplication window. When publishing to a FIFO queue, you must supply `MessageGroupId` and `MessageDeduplicationId`:
+
+```python tasks.py
+message_properties = {
+    'MessageGroupId': 'my-group-id',
+    'MessageDeduplicationId': 'unique-dedup-id',
+}
+task.apply_async(**message_properties)
+```
+
+## Result backend
+
+SQS has **no result backend**. You must configure a separate backend to store task results:
+
+<CardGroup cols={2}>
+  <Card title="Redis" icon="database" href="/brokers/redis">
+    `result_backend = 'redis://localhost:6379/0'`
+  </Card>
+  <Card title="DynamoDB" icon="cloud">
+    `result_backend = 'dynamodb://@us-east-1/celery_results'`
+  </Card>
+  <Card title="PostgreSQL / MySQL" icon="table">
+    `result_backend = 'db+postgresql://user:pass@host/db'`
+  </Card>
+  <Card title="Amazon S3" icon="folder">
+    Supported via the S3 result backend.
+  </Card>
+</CardGroup>
+
+<Warning>
+  Do not use the `amqp` result backend with SQS. It creates one SQS queue per task result and never cleans them up, which will accumulate costs quickly.
+</Warning>
+
+## Limitations
+
+SQS has several limitations compared to AMQP-based brokers:
+
+- Remote control commands (`celery inspect`, `celery control`) are **not supported**.
+- Celery events are **not supported** — you cannot use `celery events`, `celerymon`, or the Django admin monitor.
+- Long ETA/countdown tasks can loop if the delay exceeds the visibility timeout.
+- Soft shutdown is available to improve re-queuing on graceful shutdown — set `worker_soft_shutdown_timeout` to a value greater than 0.

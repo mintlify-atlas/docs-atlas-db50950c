@@ -1,0 +1,494 @@
+---
+title: "Task Class — Celery Task Base Class API"
+description: "Full reference for celery.app.task.Task: class attributes, delay(), apply_async(), retry(), apply(), request context, and autoretry configuration."
+---
+
+Every function decorated with `@app.task` becomes an instance of the `Task` class (or a subclass). The `Task` class controls how a job is serialized, routed, executed, and retried. You can set its attributes as decorator arguments, as class-level overrides in a subclass, or per-call via `apply_async()` keyword arguments.
+
+```python
+from celery import Task
+
+class BaseTask(Task):
+    """Shared base for all project tasks."""
+    abstract = True  # prevents registration as a task itself
+    max_retries = 5
+    default_retry_delay = 60
+    serializer = "json"
+
+@app.task(base=BaseTask, bind=True)
+def my_task(self, x, y):
+    return x + y
+```
+
+---
+
+## Class attributes
+
+These attributes configure the default behaviour of a task. All of them may also be passed as keyword arguments to `@app.task()`.
+
+### Identity
+
+<ParamField path="name" type="str" optional>
+  Fully-qualified task name used for routing and the task registry (e.g., `"myproject.tasks.add"`). Auto-generated from the function's module and name when not set explicitly.
+</ParamField>
+
+<ParamField path="typing" type="bool" optional>
+  Enforce call-signature checking against the decorated function's parameter list. Defaults to the `strict_typing` setting on the bound app.
+</ParamField>
+
+---
+
+### Retry configuration
+
+<ParamField path="max_retries" type="int" default="3">
+  Maximum number of automatic or explicit retries before Celery raises `MaxRetriesExceededError` and marks the task `FAILURE`. Set to `None` for unlimited retries — ensure your task eventually terminates on its own.
+</ParamField>
+
+<ParamField path="default_retry_delay" type="float" default="180">
+  Countdown in seconds between retries (3 minutes). Applied when `self.retry()` is called without an explicit `countdown` or `eta` argument.
+</ParamField>
+
+<ParamField path="autoretry_for" type="Tuple[Type[Exception], ...]" default="()">
+  Exceptions that trigger an automatic retry, sparing you from wrapping every call in `try/except self.retry()`.
+
+  ```python
+  @app.task(autoretry_for=(requests.HTTPError, requests.Timeout))
+  def fetch(url):
+      return requests.get(url).json()
+  ```
+</ParamField>
+
+<ParamField path="retry_kwargs" type="dict" optional>
+  Extra options forwarded to `self.retry()` on an automatic retry — for example `{"countdown": 30, "max_retries": 10}`.
+</ParamField>
+
+<ParamField path="retry_backoff" type="bool | int" default="False">
+  Enable exponential backoff between automatic retries. When an integer, use that as the base multiplier for the backoff delay.
+</ParamField>
+
+<ParamField path="retry_backoff_max" type="int" default="600">
+  Upper bound on the exponential backoff delay in seconds.
+</ParamField>
+
+<ParamField path="retry_jitter" type="bool" default="True">
+  Add random jitter to backoff delays to prevent thundering-herd effects on retry storms.
+</ParamField>
+
+---
+
+### Execution limits
+
+<ParamField path="rate_limit" type="str | None" default="None">
+  Per-worker rate limit for this task type. Format: `"N/s"`, `"N/m"`, or `"N/h"`. `None` disables rate limiting. This is enforced per-worker process, not globally.
+</ParamField>
+
+<ParamField path="time_limit" type="int | None" optional>
+  Hard wall-clock time limit in seconds. The worker process is sent `SIGKILL` if execution exceeds this limit. Defaults to `task_time_limit`.
+</ParamField>
+
+<ParamField path="soft_time_limit" type="int | None" optional>
+  Soft time limit in seconds. Raises `SoftTimeLimitExceeded` inside the task so it can clean up. Defaults to `task_soft_time_limit`.
+</ParamField>
+
+<ParamField path="expires" type="float | datetime | None" optional>
+  Default expiry for messages sent by this task. Tasks whose message age exceeds this value are discarded unexecuted by the worker.
+</ParamField>
+
+<ParamField path="priority" type="int | None" optional>
+  Default message priority (0–9). Interpretation is broker-specific: RabbitMQ treats higher numbers as higher priority; Redis treats 0 as the highest priority.
+</ParamField>
+
+---
+
+### Acknowledgement
+
+<ParamField path="acks_late" type="bool | None" optional>
+  Acknowledge the task message **after** execution completes rather than immediately when the worker picks it up. If the worker crashes mid-execution the broker re-delivers the message. Defaults to `task_acks_late`.
+</ParamField>
+
+<ParamField path="acks_on_failure" type="bool | None" optional>
+  Acknowledge the message even when the task raises an exception. Only applies when `acks_late=True`. Defaults to `task_acks_on_failure`.
+</ParamField>
+
+<ParamField path="acks_on_timeout" type="bool | None" optional>
+  Acknowledge the message on timeout. Only applies when `acks_late=True`. Defaults to `task_acks_on_timeout`.
+</ParamField>
+
+<ParamField path="reject_on_worker_lost" type="bool | None" optional>
+  Reject (nack) the message if the executing process is killed abruptly, allowing re-delivery. Only meaningful with `acks_late=True`.
+</ParamField>
+
+---
+
+### Result storage
+
+<ParamField path="ignore_result" type="bool | None" optional>
+  Skip storing the return value in the result backend. Callers will receive `None` from `AsyncResult.get()`. Defaults to `task_ignore_result`.
+</ParamField>
+
+<ParamField path="store_errors_even_if_ignored" type="bool | None" optional>
+  Persist exception information even when `ignore_result=True`. Useful for post-mortem debugging without the overhead of storing success results.
+</ParamField>
+
+<ParamField path="trail" type="bool" default="True">
+  Track subtask results spawned by this task in `result.children`. Required for `AsyncResult.collect()` to traverse the dependency graph.
+</ParamField>
+
+<ParamField path="track_started" type="bool | None" optional>
+  Transition the task to `STARTED` state when a worker begins executing it. Defaults to `task_track_started`.
+</ParamField>
+
+---
+
+### Serialisation
+
+<ParamField path="serializer" type="str | None" optional>
+  Message serialisation format. Options: `"json"` (default), `"pickle"`, `"yaml"`, `"msgpack"`. Must match a format registered with `kombu.serialization`.
+</ParamField>
+
+<ParamField path="compression" type="str | None" optional>
+  Optional message compression: `"zlib"`, `"bzip2"`, or any format registered with `kombu.compression`.
+</ParamField>
+
+<ParamField path="backend" type="Backend | None" optional>
+  Per-task result backend override, replacing the app-level default.
+</ParamField>
+
+---
+
+## Instance methods
+
+### `delay(*args, **kwargs)`
+
+```python
+task.delay(*args, **kwargs) -> AsyncResult
+```
+
+Shorthand for `apply_async(args, kwargs)`. Sends the task message to the broker using its configured defaults.
+
+<ParamField path="*args" type="Any">
+  Positional arguments forwarded to the task function.
+</ParamField>
+
+<ParamField path="**kwargs" type="Any">
+  Keyword arguments forwarded to the task function.
+</ParamField>
+
+<ResponseField name="return" type="AsyncResult">
+  A promise that can be used to query the task's state and retrieve its return value.
+</ResponseField>
+
+```python
+result = add.delay(4, 8)
+print(result.get(timeout=10))  # 12
+```
+
+---
+
+### `apply_async(args, kwargs, **options)`
+
+```python
+task.apply_async(
+    args=None,
+    kwargs=None,
+    task_id=None,
+    countdown=None,
+    eta=None,
+    expires=None,
+    queue=None,
+    exchange=None,
+    routing_key=None,
+    priority=None,
+    serializer=None,
+    compression=None,
+    link=None,
+    link_error=None,
+    shadow=None,
+    time_limit=None,
+    soft_time_limit=None,
+    ignore_result=None,
+    headers=None,
+    **options,
+) -> AsyncResult
+```
+
+Dispatch the task asynchronously. Supports all routing, timing, and callback options.
+
+<ParamField path="args" type="tuple" optional>
+  Positional arguments for the task function.
+</ParamField>
+
+<ParamField path="kwargs" type="dict" optional>
+  Keyword arguments for the task function.
+</ParamField>
+
+<ParamField path="task_id" type="str" optional>
+  Override the auto-generated UUID for this execution. Supply your own stable identifier to idempotently track a specific run.
+</ParamField>
+
+<ParamField path="countdown" type="float" optional>
+  Delay execution by this many seconds from now.
+</ParamField>
+
+<ParamField path="eta" type="datetime" optional>
+  Absolute UTC datetime when the task should execute. Mutually exclusive with `countdown`.
+</ParamField>
+
+<ParamField path="expires" type="float | datetime" optional>
+  Expiry as seconds from now or an absolute datetime. The task is discarded if it has not started execution by this point.
+</ParamField>
+
+<ParamField path="queue" type="str | kombu.Queue" optional>
+  Route the task to a specific queue, overriding the router's decision.
+</ParamField>
+
+<ParamField path="routing_key" type="str" optional>
+  Custom AMQP routing key for this message.
+</ParamField>
+
+<ParamField path="priority" type="int" optional>
+  Per-message priority (0–9), overriding the task-level default.
+</ParamField>
+
+<ParamField path="link" type="Signature | List[Signature]" optional>
+  One or more task signatures to apply if this task succeeds. The return value of this task is prepended to the linked task's arguments.
+</ParamField>
+
+<ParamField path="link_error" type="Signature | List[Signature]" optional>
+  One or more task signatures to apply if this task raises an exception.
+</ParamField>
+
+<ParamField path="shadow" type="str" optional>
+  Override the task name shown in logs and monitoring events.
+</ParamField>
+
+<ParamField path="headers" type="dict" optional>
+  Custom message headers. Used with the [stamping API](/api/canvas#stamping) for propagating metadata through task graphs.
+</ParamField>
+
+<ResponseField name="return" type="AsyncResult">
+  Future promise for the task's result.
+</ResponseField>
+
+```python
+from datetime import datetime, timezone, timedelta
+
+result = send_report.apply_async(
+    args=("Q4",),
+    kwargs={"format": "pdf"},
+    countdown=3600,                           # 1 hour from now
+    expires=datetime.now(timezone.utc) + timedelta(hours=24),
+    queue="reports",
+    link=notify_user.s(user_id=42),
+)
+```
+
+---
+
+### `retry(args, kwargs, exc, countdown, eta, max_retries, **options)`
+
+```python
+task.retry(
+    args=None,
+    kwargs=None,
+    exc=None,
+    throw=True,
+    eta=None,
+    countdown=None,
+    max_retries=None,
+    **options,
+)
+```
+
+Re-queue the task for a later attempt. Must be called from within a bound task (`bind=True`). Raises a `Retry` exception internally — always use `raise self.retry(...)` to signal the retry to the worker.
+
+<ParamField path="args" type="tuple" optional>
+  Positional arguments for the retry. Defaults to the current execution's arguments.
+</ParamField>
+
+<ParamField path="kwargs" type="dict" optional>
+  Keyword arguments for the retry. Defaults to the current execution's arguments.
+</ParamField>
+
+<ParamField path="exc" type="Exception" optional>
+  Original exception to wrap. When `max_retries` is exceeded, this exception is raised. If not provided, `MaxRetriesExceededError` is raised.
+</ParamField>
+
+<ParamField path="countdown" type="float" optional>
+  Seconds to wait before the retry is executed. Defaults to `default_retry_delay`.
+</ParamField>
+
+<ParamField path="eta" type="datetime" optional>
+  Absolute datetime for the retry. Mutually exclusive with `countdown`.
+</ParamField>
+
+<ParamField path="max_retries" type="int" optional>
+  Override the task's `max_retries` for this execution chain only.
+</ParamField>
+
+<ParamField path="throw" type="bool" default="True">
+  When `False`, return the `Retry` exception instead of raising it. The task is still re-queued, but execution of the current call continues after `retry()` returns.
+</ParamField>
+
+```python
+@app.task(bind=True, max_retries=5)
+def call_api(self, url):
+    try:
+        response = requests.get(url, timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except (requests.Timeout, requests.HTTPError) as exc:
+        raise self.retry(exc=exc, countdown=2 ** self.request.retries)
+```
+
+---
+
+### `apply(args, kwargs, **options)`
+
+```python
+task.apply(args=None, kwargs=None, **options) -> EagerResult
+```
+
+Execute the task **synchronously** in the current process. Blocks until the task returns. Primarily used in tests and `task_always_eager` mode.
+
+<ResponseField name="return" type="EagerResult">
+  An `AsyncResult`-compatible object whose `.get()` returns the task's return value immediately.
+</ResponseField>
+
+---
+
+## Task request context — `self.request`
+
+When `bind=True`, the `self.request` attribute (a `Context` instance) holds metadata about the current execution. All fields are `None` unless set by the broker message.
+
+<ResponseField name="id" type="str">
+  UUID of the current task execution.
+</ResponseField>
+
+<ResponseField name="args" type="tuple">
+  Positional arguments the task was called with.
+</ResponseField>
+
+<ResponseField name="kwargs" type="dict">
+  Keyword arguments the task was called with.
+</ResponseField>
+
+<ResponseField name="retries" type="int">
+  Number of times this task has been retried so far. Starts at `0`.
+</ResponseField>
+
+<ResponseField name="eta" type="datetime | None">
+  The scheduled execution time, if set.
+</ResponseField>
+
+<ResponseField name="expires" type="datetime | None">
+  The message expiry time, if set.
+</ResponseField>
+
+<ResponseField name="hostname" type="str">
+  The worker hostname executing this task.
+</ResponseField>
+
+<ResponseField name="delivery_info" type="dict">
+  AMQP delivery metadata: `exchange`, `routing_key`, `priority`, etc.
+</ResponseField>
+
+<ResponseField name="called_directly" type="bool">
+  `True` when the task is called directly (not by a worker). Used internally by `retry()` to decide whether to raise or re-queue.
+</ResponseField>
+
+<ResponseField name="is_eager" type="bool">
+  `True` when running under `task_always_eager=True` or `apply()`.
+</ResponseField>
+
+<ResponseField name="root_id" type="str | None">
+  UUID of the first task in the chain or workflow.
+</ResponseField>
+
+<ResponseField name="parent_id" type="str | None">
+  UUID of the task that spawned this one (e.g., via a chain).
+</ResponseField>
+
+<ResponseField name="group" type="str | None">
+  UUID of the group this task belongs to.
+</ResponseField>
+
+```python
+@app.task(bind=True)
+def debug_context(self):
+    print(f"Task ID  : {self.request.id}")
+    print(f"Retries  : {self.request.retries}")
+    print(f"Worker   : {self.request.hostname}")
+    print(f"Queue    : {self.request.delivery_info.get('routing_key')}")
+```
+
+---
+
+## Class-based tasks
+
+For tasks that need shared state, database connections, or heavyweight initialization, define a subclass of `Task` instead of using the decorator alone.
+
+```python
+from celery import Task
+from myproject.db import get_session
+
+class DatabaseTask(Task):
+    abstract = True
+    _session = None
+
+    @property
+    def session(self):
+        if self._session is None:
+            self._session = get_session()
+        return self._session
+
+@app.task(base=DatabaseTask, bind=True)
+def query_users(self):
+    return self.session.query(User).count()
+```
+
+<Tip>
+  Set `abstract = True` on base classes to prevent Celery from registering them as callable tasks in the task registry.
+</Tip>
+
+---
+
+## Autoretry patterns
+
+<CodeGroup>
+  ```python Simple autoretry
+  @app.task(
+      autoretry_for=(IOError, TimeoutError),
+      max_retries=10,
+      default_retry_delay=30,
+  )
+  def upload_file(path):
+      with open(path, "rb") as f:
+          s3_client.upload_fileobj(f, BUCKET, path)
+  ```
+
+  ```python Exponential backoff
+  @app.task(
+      autoretry_for=(requests.HTTPError,),
+      retry_backoff=True,        # delays: 1s, 2s, 4s, 8s …
+      retry_backoff_max=300,     # cap at 5 minutes
+      retry_jitter=True,         # add randomness
+      max_retries=8,
+  )
+  def call_webhook(url, payload):
+      requests.post(url, json=payload, timeout=10).raise_for_status()
+  ```
+
+  ```python Manual retry with escalation
+  @app.task(bind=True, max_retries=3)
+  def send_email(self, recipient, subject, body):
+      try:
+          smtp_send(recipient, subject, body)
+      except SMTPTemporaryError as exc:
+          delay = 60 * (2 ** self.request.retries)  # 60s, 120s, 240s
+          raise self.retry(exc=exc, countdown=delay)
+      except SMTPPermanentError:
+          # Don't retry permanent failures
+          log_failed_email(recipient)
+  ```
+</CodeGroup>

@@ -1,0 +1,455 @@
+---
+title: "Canvas Primitives — Celery Workflow Composition API"
+description: "Reference for celery.canvas: Signature, chain, group, chord, chunks, xmap, xstarmap, and the stamping API for building multi-step distributed workflows."
+---
+
+The canvas module provides composable primitives for building task workflows — from simple sequential pipelines to parallel fan-out with callbacks. All primitives are lazy: they describe a workflow without executing it. Call the resulting object (or use `.delay()` / `.apply_async()`) to dispatch.
+
+```python
+from celery import signature, chain, group, chord, chunks, xmap, xstarmap
+```
+
+---
+
+## Signature
+
+A `Signature` is a serialisable description of a single task invocation — its name, arguments, and execution options. All other canvas primitives are composed of `Signature` objects.
+
+### Construction
+
+```python
+# Full form
+from celery import signature
+sig = signature("tasks.add", args=(2, 2), kwargs={}, options={"countdown": 10})
+
+# Shorthand using .s() on the task
+sig = add.s(2, 2)
+
+# Immutable shorthand: ignores prepended args from a chain
+sig = add.si(2, 2)
+
+# With execution options chained via .set()
+sig = add.s(2, 2).set(countdown=10, queue="math")
+```
+
+<ParamField path="task" type="str | Task" required>
+  Task class, instance, or registered name string.
+</ParamField>
+
+<ParamField path="args" type="tuple" optional>
+  Positional arguments to apply to the task.
+</ParamField>
+
+<ParamField path="kwargs" type="dict" optional>
+  Keyword arguments to apply to the task.
+</ParamField>
+
+<ParamField path="options" type="dict" optional>
+  Execution options forwarded to `apply_async()` (e.g., `countdown`, `queue`, `priority`).
+</ParamField>
+
+<ParamField path="immutable" type="bool" default="False">
+  When `True`, the signature ignores any prepended positional arguments from a chain. Equivalent to using `.si()`.
+</ParamField>
+
+### Methods
+
+#### `delay(*partial_args, **partial_kwargs)`
+
+Shortcut for `apply_async(partial_args, partial_kwargs)`.
+
+```python
+add.s(2, 2).delay()      # fires immediately
+add.s(2).delay(4)        # partial arg prepended → add(4, 2)
+```
+
+#### `apply_async(args=None, kwargs=None, **options)`
+
+Dispatch the signature asynchronously, merging any partial args.
+
+```python
+add.s(2, 2).apply_async(countdown=60, queue="low-priority")
+```
+
+#### `apply(args=None, kwargs=None, **options)`
+
+Execute synchronously in the current process.
+
+#### `set(**options)`
+
+Update execution options in-place and return `self` for chaining.
+
+```python
+sig = add.s(2, 2).set(countdown=30).set(expires=600)
+```
+
+#### `clone(args=None, kwargs=None, **opts)`
+
+Return a copy of the signature with optional partial args merged in.
+
+#### `link(callback)` / `link_error(errback)`
+
+Attach success or error callbacks.
+
+```python
+add.s(2, 2).link(save_result.s()).link_error(notify_failure.s())
+```
+
+#### `freeze(_id=None, group_id=None, root_id=None, parent_id=None)`
+
+Assign a concrete task UUID without dispatching. Returns the corresponding `AsyncResult`.
+
+### Chaining with `|`
+
+The `|` operator creates a `chain` from two signatures:
+
+```python
+pipeline = download.s(url) | parse.s() | store.s()
+result = pipeline.delay()
+```
+
+---
+
+## `chain(*tasks)`
+
+Execute tasks **sequentially**, passing each task's return value as the first positional argument to the next task.
+
+```python
+from celery import chain
+
+result = chain(add.s(2, 2), add.s(4), mul.s(3))()
+# Equivalent to mul(add(add(2, 2), 4), 3) = mul(add(4, 4), 3) = mul(8, 3) = 24
+result.get()  # 24
+```
+
+<ParamField path="*tasks" type="Signature | Iterable[Signature]" required>
+  Task signatures to chain, left-to-right. If a single iterable is passed it is used directly — allowing generator expressions.
+
+  ```python
+  lazy_chain = chain(add.s(i) for i in range(10))
+  ```
+</ParamField>
+
+### Traversing results
+
+Each step's result is available via `result.parent`:
+
+```python
+r = (add.s(2, 2) | add.s(4) | add.s(8))()
+r.get()           # 16  (final result)
+r.parent.get()    # 8   (second step result)
+r.parent.parent.get()  # 4  (first step result)
+```
+
+### Immutable tasks in a chain
+
+Use `.si()` (or `immutable=True`) to prevent a task from receiving the previous result:
+
+```python
+# send_report does NOT receive add's return value
+pipeline = add.s(2, 2) | send_report.si("Q4 Summary")
+```
+
+---
+
+## `group(*tasks)`
+
+Execute tasks **in parallel**. Returns a `GroupResult` that aggregates all individual `AsyncResult` objects.
+
+```python
+from celery import group
+
+job = group(add.s(i, i) for i in range(10))
+result = job()
+result.get()     # [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+```
+
+<ParamField path="*tasks" type="Signature | Iterable[Signature]" required>
+  Task signatures to run in parallel. If a single iterable is passed it is used directly.
+</ParamField>
+
+<ParamField path="**options" type="Any" optional>
+  Execution options applied to every task in the group (e.g., `queue`, `priority`).
+</ParamField>
+
+### `GroupResult`
+
+`group()` returns a `GroupResult` when called:
+
+```python
+from celery.result import GroupResult
+
+grp_result: GroupResult = job.apply_async()
+grp_result.successful()        # True if all tasks succeeded
+grp_result.failed()            # True if any task failed
+grp_result.waiting()           # True if any task is still pending
+grp_result.ready()             # True if all tasks have completed
+grp_result.completed_count()   # number of successful tasks
+grp_result.join()              # block until all complete, return list of results
+grp_result.join_native()       # backend-optimised join (Redis / AMQP)
+grp_result.forget()            # discard all results
+```
+
+<Warning>
+  Do not call `group.apply_async()` with `link=` — use a `chord` instead to attach a callback to a parallel group.
+</Warning>
+
+---
+
+## `chord(header, body)`
+
+A `chord` is a **group with a callback**: the `body` task is called with the list of results from the `header` group once all header tasks complete.
+
+```python
+from celery import chord
+
+# Sum all parallel results
+result = chord(
+    [add.s(i, i) for i in range(10)],  # header: 10 parallel tasks
+    xsum.s(),                            # body: called with [0,2,4,...18]
+)()
+result.get()  # 90
+```
+
+<ParamField path="header" type="List[Signature] | group" required>
+  The parallel tasks that form the chord's header.
+</ParamField>
+
+<ParamField path="body" type="Signature" optional>
+  The callback task applied with the header results as its first argument. Can be supplied at construction or when calling the chord: `chord(header)(body.s())`.
+</ParamField>
+
+### Calling a chord
+
+```python
+# Body at construction
+c = chord([add.s(1, 1), add.s(2, 2)], xsum.s())
+result = c()
+
+# Body at call time
+c = chord([add.s(1, 1), add.s(2, 2)])
+result = c(xsum.s())
+```
+
+### Error handling
+
+Attach an error handler to the body with `on_error`:
+
+```python
+c = chord([add.s(1, 1), add.s(2, 2)], xsum.s())
+c.on_error(handle_chord_error.s()).delay()
+```
+
+### Chaining chords
+
+Chords compose with `|`:
+
+```python
+pipeline = (
+    chord([fetch.s(url) for url in urls], merge.s())
+    | store.s()
+    | notify.si()
+)
+pipeline.delay()
+```
+
+<Note>
+  The result backend must support chord synchronisation. Redis and RabbitMQ with the AMQP backend work natively; the SQLAlchemy and cache backends use polling.
+</Note>
+
+---
+
+## `chunks(task, it, n)`
+
+Partition an iterable `it` into chunks of size `n` and execute each chunk as a separate `xstarmap` task.
+
+```python
+from celery import chunks
+
+# Process 1000 URLs in batches of 100
+job = chunks(process_url.s(), urls, 100)
+job()  # dispatches 10 tasks, each processing 100 URLs
+```
+
+<ParamField path="task" type="Signature" required>
+  The task signature to apply to each chunk.
+</ParamField>
+
+<ParamField path="it" type="Iterable" required>
+  The iterable of items to partition.
+</ParamField>
+
+<ParamField path="n" type="int" required>
+  Chunk size.
+</ParamField>
+
+```python
+# Equivalent expansion
+group(
+    xstarmap(process_url.s(), chunk)
+    for chunk in partition(urls, 100)
+)
+```
+
+---
+
+## `xmap(task, it)`
+
+Apply `task` to each item in `it` **sequentially within a single worker process** — analogous to Python's `map()`. This is **not** a parallel operation.
+
+```python
+from celery import xmap
+
+# Executes add.s(x) for each x in [1,2,3,4,5] in sequence
+result = xmap(add.s(), [1, 2, 3, 4, 5])()
+result.get()  # [1, 2, 3, 4, 5]  (add(x) where add requires two args)
+```
+
+<ParamField path="task" type="Signature" required>
+  Signature applied to each element.
+</ParamField>
+
+<ParamField path="it" type="Iterable" required>
+  Items to map over. Each element is passed as the single argument to the task.
+</ParamField>
+
+<Note>
+  Use `group` for true parallel execution. `xmap` is useful when you need ordered, serial fan-out within a single task execution context.
+</Note>
+
+---
+
+## `xstarmap(task, it)`
+
+Like `xmap`, but unpacks each item in `it` as star arguments to `task` — analogous to `itertools.starmap`.
+
+```python
+from celery import xstarmap
+
+pairs = [(2, 2), (4, 4), (8, 8)]
+result = xstarmap(add.s(), pairs)()
+result.get()  # [4, 8, 16]
+```
+
+<ParamField path="task" type="Signature" required>
+  Signature to apply. Each element of `it` is unpacked as positional args.
+</ParamField>
+
+<ParamField path="it" type="Iterable[tuple]" required>
+  Iterable of tuples. Each tuple is star-unpacked as arguments to `task`.
+</ParamField>
+
+---
+
+## Stamping API
+
+The stamping API lets you attach arbitrary metadata headers to every task in a canvas primitive. Headers propagate through the workflow — to callbacks, error-backs, and linked tasks.
+
+### `Signature.stamp(visitor=None, append_stamps=False, **headers)`
+
+Attach headers directly or via a visitor.
+
+```python
+# Direct header stamping
+add.s(2, 2).stamp(request_id="abc-123", tenant_id="acme")
+
+# Check which headers are stamps
+sig.options["stamped_headers"]   # ["request_id", "tenant_id"]
+sig.options["request_id"]        # "abc-123"
+```
+
+<ParamField path="visitor" type="StampingVisitor" optional>
+  A `StampingVisitor` subclass that computes headers per-primitive (signature, group, chain, etc.).
+</ParamField>
+
+<ParamField path="append_stamps" type="bool" default="False">
+  When `True`, duplicate stamp keys are collected into a list rather than overwritten.
+</ParamField>
+
+<ParamField path="**headers" type="Any" optional>
+  Arbitrary key-value pairs added as message headers.
+</ParamField>
+
+### `StampingVisitor`
+
+Subclass `StampingVisitor` to customise stamp logic per canvas type:
+
+```python
+from celery.canvas import StampingVisitor
+
+class TraceVisitor(StampingVisitor):
+    def on_signature(self, sig, **headers):
+        return {"trace_id": generate_trace_id()}
+
+    def on_group_start(self, group, **headers):
+        return {"span_id": generate_span_id()}
+
+# Apply to an entire workflow
+workflow = chain(fetch.s(url) | process.s() | store.s())
+workflow.stamp(TraceVisitor())
+workflow.delay()
+```
+
+Stamps are available inside tasks via `self.request.headers`:
+
+```python
+@app.task(bind=True)
+def process(self, data):
+    trace_id = (self.request.headers or {}).get("trace_id")
+```
+
+---
+
+## Full workflow example
+
+<CodeGroup>
+  ```python Sequential pipeline
+  from celery import chain
+
+  # Download → parse → persist
+  result = (
+      download.s("https://example.com/data.csv")
+      | parse_csv.s()
+      | save_to_db.s(table="import_data")
+  ).delay()
+
+  record = result.get(timeout=120)
+  ```
+
+  ```python Parallel fan-out
+  from celery import group
+
+  urls = ["https://a.com", "https://b.com", "https://c.com"]
+  job = group(fetch.s(url) for url in urls)
+  results = job().get(timeout=30)   # [resp_a, resp_b, resp_c]
+  ```
+
+  ```python Parallel fan-out with callback
+  from celery import chord
+
+  result = chord(
+      [process_image.s(img_id) for img_id in image_ids],
+      generate_report.s(title="Batch Results"),
+  )()
+
+  report = result.get(timeout=300)
+  ```
+
+  ```python Complex nested workflow
+  from celery import chain, group, chord
+
+  pipeline = chain(
+      validate.s(order_id),
+      chord(
+          group(
+              charge_payment.s(),
+              reserve_inventory.s(),
+              send_confirmation_email.s(),
+          ),
+          finalize_order.s(),
+      ),
+      notify_warehouse.si(order_id),
+  )
+  pipeline.delay()
+  ```
+</CodeGroup>

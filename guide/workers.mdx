@@ -1,0 +1,347 @@
+---
+title: "Running and Managing Celery Workers"
+description: "Start, configure, and control Celery workers: choose a concurrency pool, enable autoscaling, manage queues, inspect running tasks, and handle graceful shutdown."
+---
+
+Workers are the processes that receive task messages from the broker and execute them. You can run multiple workers across many machines, tune concurrency and memory limits, and control them at runtime using remote control commands — all without restarting.
+
+## Starting a worker
+
+Run a worker in the foreground with `celery worker`:
+
+```bash
+celery -A proj worker -l INFO
+```
+
+To run multiple workers on the same machine, give each one a unique node name with `--hostname`:
+
+```bash
+celery -A proj worker --loglevel=INFO --concurrency=10 -n worker1@%h
+celery -A proj worker --loglevel=INFO --concurrency=10 -n worker2@%h
+celery -A proj worker --loglevel=INFO --concurrency=10 -n worker3@%h
+```
+
+The `%h` variable expands to the current hostname including the domain. Other available variables:
+
+| Variable | Expands to |
+|---|---|
+| `%h` | Hostname including domain (`george.example.com`) |
+| `%n` | Hostname only (`george`) |
+| `%d` | Domain only (`example.com`) |
+
+## Concurrency and pool options
+
+Control how many tasks run concurrently with `--concurrency`. The default is the number of CPU cores on the machine:
+
+```bash
+celery -A proj worker --concurrency=4
+```
+
+Choose the worker pool implementation with `--pool`:
+
+<Tabs>
+  <Tab title="prefork (default)">
+    Uses `multiprocessing`. Forks separate OS processes. Best for CPU-bound and I/O-bound workloads. Supports hard and soft time limits.
+
+    ```bash
+    celery -A proj worker --pool=prefork --concurrency=8
+    ```
+  </Tab>
+  <Tab title="eventlet">
+    Uses green threads via `eventlet`. Best for high-concurrency I/O tasks (HTTP requests, database calls). Does not support time limits.
+
+    ```bash
+    pip install eventlet
+    celery -A proj worker --pool=eventlet --concurrency=100
+    ```
+  </Tab>
+  <Tab title="gevent">
+    Like `eventlet` but using the `gevent` library. High concurrency for I/O tasks.
+
+    ```bash
+    pip install gevent
+    celery -A proj worker --pool=gevent --concurrency=100
+    ```
+  </Tab>
+  <Tab title="threads">
+    Uses Python threads. Does not have the full isolation of prefork but avoids GIL contention for I/O-bound tasks. No time limit support.
+
+    ```bash
+    celery -A proj worker --pool=threads --concurrency=10
+    ```
+  </Tab>
+  <Tab title="solo">
+    Single-threaded, no pool. Executes tasks in the main process. Useful for debugging. Remote control commands work but are blocked while a task is running.
+
+    ```bash
+    celery -A proj worker --pool=solo
+    ```
+  </Tab>
+</Tabs>
+
+## Autoscaling
+
+The autoscaler dynamically adjusts the pool size based on load. Provide `--autoscale=MAX,MIN`:
+
+```bash
+# Always keep at least 3 processes, scale up to 10 when busy
+celery -A proj worker --autoscale=10,3
+```
+
+The autoscaler adds processes when the queue has work and removes processes when the load drops. Implement custom autoscale logic by subclassing `celery.worker.autoscale.Autoscaler` and pointing to it with the `worker_autoscaler` setting.
+
+## Queue management
+
+By default a worker consumes from all queues defined in `task_queues` (falling back to the default `celery` queue). Restrict consumption at startup with `-Q`:
+
+```bash
+# Consume only from 'foo', 'bar', and 'baz'
+celery -A proj worker -l INFO -Q foo,bar,baz
+```
+
+### Adding and removing queues at runtime
+
+Add a queue to a running worker without restarting:
+
+```bash
+celery -A proj control add_consumer foo
+celery -A proj control add_consumer foo -d celery@worker1.local
+```
+
+Remove a queue from a running worker:
+
+```bash
+celery -A proj control cancel_consumer foo
+```
+
+Do the same programmatically:
+
+```python
+app.control.add_consumer('foo', reply=True)
+app.control.cancel_consumer('foo', reply=True)
+```
+
+List active queues on a worker:
+
+```bash
+celery -A proj inspect active_queues
+```
+
+## Time limits
+
+A task that hangs indefinitely blocks a worker slot. Protect against this with hard and soft time limits:
+
+```python
+from myapp import app
+from celery.exceptions import SoftTimeLimitExceeded
+
+@app.task
+def mytask():
+    try:
+        do_work()
+    except SoftTimeLimitExceeded:
+        clean_up_in_a_hurry()
+```
+
+Set limits globally in app configuration:
+
+```python
+app.conf.task_time_limit = 120       # hard: kill the process
+app.conf.task_soft_time_limit = 100  # soft: raise SoftTimeLimitExceeded
+```
+
+Or pass them per-task:
+
+```bash
+celery -A proj worker --time-limit=120 --soft-time-limit=100
+```
+
+Change limits on a running worker via remote control:
+
+```python
+app.control.time_limit(
+    'tasks.crawl_the_web',
+    soft=60,
+    hard=120,
+    reply=True
+)
+```
+
+<Note>
+Time limits require the `SIGUSR1` signal and work only with the `prefork` and `gevent` pools. They do not work on Windows.
+</Note>
+
+## Max tasks and memory per child
+
+Recycle prefork worker processes after N tasks to contain memory leaks:
+
+```bash
+celery -A proj worker --max-tasks-per-child=1000
+```
+
+Or limit by resident memory (in KB):
+
+```bash
+celery -A proj worker --max-memory-per-child=200000
+```
+
+Both settings are also available as `worker_max_tasks_per_child` and `worker_max_memory_per_child` in app configuration.
+
+## Inspecting running workers
+
+`celery inspect` queries running workers through the remote control channel:
+
+```python
+i = app.control.inspect()
+
+i.registered()   # tasks registered on each worker
+i.active()       # currently executing tasks
+i.reserved()     # tasks received but not yet started
+i.scheduled()    # ETA/countdown tasks waiting in the worker
+i.stats()        # detailed worker statistics
+```
+
+Use the CLI equivalents:
+
+```bash
+celery -A proj inspect registered
+celery -A proj inspect active
+celery -A proj inspect stats
+```
+
+Target a specific worker with `--destination`:
+
+```bash
+celery -A proj inspect active -d celery@worker1.local
+```
+
+## Remote control commands
+
+### Ping
+
+Verify which workers are alive:
+
+```python
+app.control.ping(timeout=0.5)
+# [{'worker1.example.com': 'pong'}, {'worker2.example.com': 'pong'}]
+```
+
+### Rate limiting at runtime
+
+Change the rate limit for a task type without restarting:
+
+```python
+app.control.rate_limit('myapp.mytask', '200/m')
+
+# Target specific workers only
+app.control.rate_limit(
+    'myapp.mytask', '200/m',
+    destination=['celery@worker1.example.com']
+)
+```
+
+### Remote shutdown
+
+Gracefully shut down one or all workers:
+
+```python
+app.control.broadcast('shutdown')                              # all workers
+app.control.broadcast('shutdown', destination='worker1@example.com')
+```
+
+### Broadcast
+
+Send any control command to workers:
+
+```python
+app.control.broadcast(
+    'rate_limit',
+    arguments={'task_name': 'myapp.mytask', 'rate_limit': '200/m'},
+    reply=True,
+    destination=['worker1@example.com']
+)
+```
+
+## Worker shutdown lifecycle
+
+Workers support a graduated shutdown sequence:
+
+<Steps>
+  <Step title="Warm shutdown (SIGTERM)">
+    The worker stops accepting new tasks and waits for all currently executing tasks to complete before exiting. Additional `SIGTERM` signals are ignored during this phase.
+  </Step>
+  <Step title="Soft shutdown (optional)">
+    Enabled by setting `worker_soft_shutdown_timeout` to a positive number of seconds. Adds a time-bounded window between warm and cold shutdown, giving tasks a grace period to finish. Triggered by a second interrupt signal during warm shutdown.
+  </Step>
+  <Step title="Cold shutdown (SIGQUIT)">
+    Stops all executing tasks immediately and terminates. Set `REMAP_SIGTERM=SIGQUIT` in the environment to map `SIGTERM` to a cold shutdown instead.
+  </Step>
+  <Step title="Hard shutdown (repeated SIGINT)">
+    Spam `Ctrl+C` multiple times to force immediate termination by raising `WorkerTerminate` in the main process. Use as a last resort only.
+  </Step>
+</Steps>
+
+Process signals summary:
+
+| Signal | Effect |
+|---|---|
+| `SIGTERM` | Warm shutdown — wait for running tasks |
+| `SIGQUIT` | Cold shutdown — terminate immediately |
+| `SIGUSR1` | Dump traceback for all threads |
+| `SIGUSR2` | Attach remote debugger |
+| `SIGHUP` | Restart worker (background daemon only) |
+
+Force-kill all worker processes as a last resort:
+
+```bash
+pkill -9 -f 'celery worker'
+```
+
+## Logging configuration
+
+Set the log level with `-l` / `--loglevel`:
+
+```bash
+celery -A proj worker -l DEBUG    # DEBUG, INFO, WARNING, ERROR, CRITICAL
+```
+
+Write logs to a file with `--logfile`. Use per-process log files in the prefork pool with the `%i` variable:
+
+```bash
+# One log file per pool process
+celery -A proj worker -n worker1@%h -c2 --logfile=/var/log/celery/%n-%i.log
+```
+
+File path variables:
+
+| Variable | Expands to |
+|---|---|
+| `%p` | Full node name |
+| `%h` | Hostname with domain |
+| `%n` | Hostname only |
+| `%d` | Domain only |
+| `%i` | Pool process index (0 = main process) |
+
+## Custom remote control commands
+
+Register your own inspect and control commands:
+
+```python
+from celery.worker.control import control_command, inspect_command
+
+@control_command(args=[('n', int)], signature='[N=1]')
+def increase_prefetch_count(state, n=1):
+    state.consumer.qos.increment_eventually(n)
+    return {'ok': 'prefetch count incremented'}
+
+@inspect_command()
+def current_prefetch_count(state):
+    return {'prefetch_count': state.consumer.qos.value}
+```
+
+Import these at worker startup (e.g. in the same module as your Celery app or in the `imports` setting), then use them from the CLI:
+
+```bash
+celery -A proj control increase_prefetch_count 3
+celery -A proj inspect current_prefetch_count
+```

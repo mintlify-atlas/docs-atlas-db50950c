@@ -1,0 +1,221 @@
+---
+title: 'RabbitMQ: Production-Ready AMQP Broker for Celery'
+description: 'Configure RabbitMQ as your Celery broker with virtual hosts, SSL/TLS, quorum queues, and high-availability options for production deployments.'
+---
+
+RabbitMQ is the default and recommended broker for production Celery deployments. It implements the AMQP protocol natively, supports durable queues, publisher confirms, and flexible routing — making it the most reliable choice for mission-critical task queues.
+
+## Installation
+
+<Tabs>
+  <Tab title="Ubuntu / Debian">
+    ```bash
+    sudo apt-get install rabbitmq-server
+    ```
+  </Tab>
+  <Tab title="macOS (Homebrew)">
+    ```bash
+    brew install rabbitmq
+    ```
+
+    After installing, add the RabbitMQ sbin directory to your shell path (e.g., `.bash_profile` or `.zshrc`):
+
+    ```bash
+    export PATH=$PATH:/usr/local/sbin
+    ```
+  </Tab>
+  <Tab title="Docker">
+    ```bash
+    docker run -d --name rabbitmq \
+      -p 5672:5672 \
+      -p 15672:15672 \
+      rabbitmq:3-management
+    ```
+
+    The management UI is available at `http://localhost:15672` (default credentials: `guest` / `guest`).
+  </Tab>
+</Tabs>
+
+<Note>
+  On macOS with DHCP, configure a permanent hostname before starting RabbitMQ. RabbitMQ uses the hostname to name its node (e.g., `rabbit@myhost`), and an IP-based hostname like `23.10.112.31.comcast.net` will be rejected.
+
+  ```bash
+  sudo scutil --set HostName myhost.local
+  ```
+
+  Then add `127.0.0.1 localhost myhost myhost.local` to `/etc/hosts`.
+</Note>
+
+## Starting and stopping
+
+```bash
+# Start the server
+sudo rabbitmq-server
+
+# Start in background
+sudo rabbitmq-server -detached
+
+# Stop gracefully (do not use kill)
+sudo rabbitmqctl stop
+```
+
+<Warning>
+  Never use `kill` to stop RabbitMQ. Always use `rabbitmqctl stop` to ensure a clean shutdown and prevent data corruption.
+</Warning>
+
+## Virtual host and user setup
+
+Celery needs a dedicated RabbitMQ user, virtual host, and the correct permissions. Run these commands once during initial setup:
+
+<Steps>
+  <Step title="Create a user">
+    ```bash
+    sudo rabbitmqctl add_user myuser mypassword
+    ```
+  </Step>
+  <Step title="Create a virtual host">
+    ```bash
+    sudo rabbitmqctl add_vhost myvhost
+    ```
+  </Step>
+  <Step title="Set user tags">
+    ```bash
+    sudo rabbitmqctl set_user_tags myuser mytag
+    ```
+  </Step>
+  <Step title="Grant permissions">
+    ```bash
+    sudo rabbitmqctl set_permissions -p myvhost myuser ".*" ".*" ".*"
+    ```
+  </Step>
+</Steps>
+
+## Basic configuration
+
+Set the `broker_url` in your Celery configuration to point to your RabbitMQ instance:
+
+```python celeryconfig.py
+broker_url = 'amqp://myuser:mypassword@localhost:5672/myvhost'
+```
+
+The URL format is:
+
+```text
+amqp://username:password@hostname:port/vhost
+```
+
+The default guest credentials are only permitted for local connections. For any remote or production setup, create a dedicated user as shown above.
+
+## SSL / TLS configuration
+
+To encrypt broker connections, use the `amqps://` scheme and configure `broker_use_ssl` with your certificate paths:
+
+```python celeryconfig.py
+import ssl
+
+broker_url = 'amqps://myuser:mypassword@broker.example.com:5671/myvhost'
+
+broker_use_ssl = {
+    'keyfile': '/var/ssl/private/worker-key.pem',
+    'certfile': '/var/ssl/amqp-server-cert.pem',
+    'ca_certs': '/var/ssl/myca.pem',
+    'cert_reqs': ssl.CERT_REQUIRED,
+}
+```
+
+<Note>
+  Since Celery 5.1, `py-amqp` always validates server certificates. You no longer need to explicitly set `cert_reqs` to `ssl.CERT_REQUIRED` — it is the default. Setting `ssl.CERT_NONE` is insecure and should be avoided.
+</Note>
+
+## Quorum queues
+
+<Note>
+  Quorum queues require Celery 5.5 or later.
+</Note>
+
+Quorum queues are RabbitMQ's modern, replicated queue type recommended for high availability. You can enable them per queue or as the global default.
+
+<Tabs>
+  <Tab title="Per-queue configuration">
+    ```python celeryconfig.py
+    from kombu import Queue
+
+    task_queues = [
+        Queue('my-queue', queue_arguments={'x-queue-type': 'quorum'})
+    ]
+    broker_transport_options = {'confirm_publish': True}
+    ```
+  </Tab>
+  <Tab title="Global default">
+    ```python celeryconfig.py
+    task_default_queue_type = 'quorum'
+    task_default_exchange_type = 'topic'
+    task_default_queue = 'my-queue'
+    broker_transport_options = {'confirm_publish': True}
+
+    task_routes = {
+        '*': {
+            'routing_key': 'my-queue',
+        },
+    }
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  Quorum queues **disable global QoS**, which affects several Celery features:
+
+  - **Autoscaling** relies on adjusting the prefetch count dynamically — it will not work with quorum queues.
+  - **`worker_enable_prefetch_count_reduction`** becomes a no-op.
+  - **ETA/Countdown tasks** block the worker until the scheduled time, because the prefetch count can no longer be increased to fetch the next task.
+
+  To handle ETA/Countdown tasks correctly with quorum queues, Celery automatically enables **Native Delayed Delivery** when quorum queues are detected.
+</Warning>
+
+### Native Delayed Delivery
+
+When quorum queues are active, Celery uses RabbitMQ's native scheduling capabilities (based on the NServiceBus delayed delivery design) to schedule ETA and countdown tasks without blocking workers.
+
+Native Delayed Delivery is enabled automatically. By default, the delay queues it creates are also quorum queues. To use classic queues for the delay infrastructure instead:
+
+```python celeryconfig.py
+broker_native_delayed_delivery_queue_type = 'classic'
+```
+
+Celery detects whether quorum queues are in use via the `worker_detect_quorum_queues` setting. Keep this enabled (it is on by default).
+
+## Result backend options
+
+RabbitMQ itself is **not recommended** as a result backend for production. Use one of these instead:
+
+<CardGroup cols={2}>
+  <Card title="Redis" icon="database" href="/brokers/redis">
+    The most common pairing with RabbitMQ. Redis stores task results with configurable TTLs and supports Sentinel for HA.
+  </Card>
+  <Card title="RPC backend" icon="arrow-right-arrow-left">
+    Use `result_backend = 'rpc://'` for transient results returned directly over AMQP. Results are only accessible once and are not persisted.
+  </Card>
+  <Card title="Database backends" icon="table">
+    SQLAlchemy-compatible databases (`db+postgresql://`, `db+mysql://`) for durable, queryable result storage.
+  </Card>
+  <Card title="Amazon DynamoDB" icon="cloud">
+    Use `result_backend = 'dynamodb://@us-east-1/celery_results'` for serverless result storage in AWS environments.
+  </Card>
+</CardGroup>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="nodedown errors with rabbitmqctl">
+    If `rabbitmqctl` reports `nodedown`, the RabbitMQ Erlang node name may not match the system hostname. On DHCP systems, set a permanent hostname with `sudo scutil --set HostName myhost.local` and add it to `/etc/hosts`. Verify the node name with `sudo rabbitmqctl status`.
+  </Accordion>
+  <Accordion title="Permission denied connecting from remote hosts">
+    The built-in `guest` user can only connect from `localhost`. Create a dedicated user with `rabbitmqctl add_user` and grant it permissions on your virtual host with `rabbitmqctl set_permissions`.
+  </Accordion>
+  <Accordion title="SSL handshake failures">
+    Ensure the certificate CN or SAN matches the broker hostname. Check that `ca_certs` points to the CA that signed the broker certificate. Since Celery 5.1, certificate validation is always enforced — a mismatched or self-signed cert without the correct CA will cause connection failures.
+  </Accordion>
+  <Accordion title="ETA tasks re-executing in a loop with quorum queues">
+    When the time-to-execute exceeds the prefetch window, ETA tasks can loop. With quorum queues enabled, Celery activates Native Delayed Delivery automatically to prevent this. Confirm `worker_detect_quorum_queues = True` (the default) is set.
+  </Accordion>
+</AccordionGroup>

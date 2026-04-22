@@ -1,0 +1,439 @@
+---
+title: "Defining and Configuring Celery Tasks"
+description: "Learn how to define tasks with decorators, configure retries and rate limits, handle errors, manage task states, and write idempotent task functions."
+---
+
+Tasks are the building blocks of every Celery application. A task is a class created from any callable that performs dual roles: it defines what happens when a task is called (sending a message) and what happens when a worker receives that message. Every task has a unique name referenced in messages so the worker can find the right function to execute.
+
+## Defining tasks
+
+Use the `@app.task` decorator to turn any callable into a Celery task:
+
+```python
+from .models import User
+
+@app.task
+def create_user(username, password):
+    User.objects.create(username=username, password=password)
+```
+
+Pass options directly to the decorator to configure task behavior:
+
+```python
+@app.task(serializer='json')
+def create_user(username, password):
+    User.objects.create(username=username, password=password)
+```
+
+### Using `@shared_task` in Django and libraries
+
+If you are writing a Django app or a reusable library, use `@shared_task` instead of `@app.task`. This lets the task bind to whatever Celery app is active at runtime rather than requiring a specific app instance:
+
+```python
+from celery import shared_task
+
+@shared_task
+def add(x, y):
+    return x + y
+```
+
+### Multiple decorators
+
+When combining `@app.task` with other decorators, `@app.task` must be the outermost decorator (first in the list, since Python applies decorators bottom-up):
+
+```python
+@app.task
+@decorator2
+@decorator1
+def add(x, y):
+    return x + y
+```
+
+## Task naming
+
+Every task must have a unique name. If you don't provide one, Celery generates a name from the module and function name automatically:
+
+```python
+# In tasks.py
+@app.task
+def add(x, y):
+    return x + y
+
+# The auto-generated name is 'tasks.add'
+>>> add.name
+'tasks.add'
+```
+
+Set an explicit name with the `name` argument:
+
+```python
+@app.task(name='tasks.add')
+def add(x, y):
+    return x + y
+```
+
+<Tip>
+Use the module name as a namespace prefix (e.g. `myapp.tasks.add`) to avoid collisions when tasks with the same function name exist in multiple modules.
+</Tip>
+
+### Customizing auto-generated names
+
+Override `gen_task_name` on a custom `Celery` subclass to strip unwanted segments from all auto-generated names:
+
+```python
+from celery import Celery
+
+class MyCelery(Celery):
+
+    def gen_task_name(self, name, module):
+        if module.endswith('.tasks'):
+            module = module[:-6]
+        return super().gen_task_name(name, module)
+
+app = MyCelery('main')
+```
+
+<Warning>
+`gen_task_name` must be a pure function — the same input must always produce the same output.
+</Warning>
+
+## Bound tasks
+
+A bound task receives the task instance as its first argument (`self`). Enable this with `bind=True`:
+
+```python
+from celery.utils.log import get_task_logger
+
+logger = get_task_logger(__name__)
+
+@app.task(bind=True)
+def add(self, x, y):
+    logger.info(self.request.id)
+```
+
+You need bound tasks whenever you access `self.retry()`, read `self.request`, or add behaviour to a custom base class.
+
+## Task inheritance
+
+Specify a custom base class with the `base` argument to share lifecycle hooks and attributes across multiple tasks:
+
+```python
+import celery
+
+class MyTask(celery.Task):
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        print('{0!r} failed: {1!r}'.format(task_id, exc))
+
+@app.task(base=MyTask)
+def add(x, y):
+    raise KeyError()
+```
+
+### Caching resources with a custom base class
+
+Task instances are global singletons — `__init__` is called once per process, not once per invocation. Use this to cache expensive resources like database connections:
+
+```python
+from celery import Task
+
+class DatabaseTask(Task):
+    _db = None
+
+    @property
+    def db(self):
+        if self._db is None:
+            self._db = Database.connect()
+        return self._db
+```
+
+Apply the base class to a specific task:
+
+```python
+from celery.app import task
+
+@app.task(base=DatabaseTask, bind=True)
+def process_rows(self: task):
+    for row in self.db.table.all():
+        process_row(row)
+```
+
+Or set it app-wide by passing `task_cls` when creating the app:
+
+```python
+from celery import Celery
+
+app = Celery('tasks', task_cls='your.module.path:DatabaseTask')
+```
+
+## Key task options
+
+<AccordionGroup>
+  <Accordion title="max_retries">
+    Maximum number of retries before giving up. Defaults to `3`. Set to `None` to retry forever.
+
+    ```python
+    @app.task(bind=True, max_retries=5)
+    def fetch_data(self, url):
+        ...
+    ```
+  </Accordion>
+
+  <Accordion title="default_retry_delay">
+    Default delay in seconds before a retry executes. Accepts `int` or `float`. Defaults to 3 minutes (180 seconds).
+
+    ```python
+    @app.task(bind=True, default_retry_delay=30 * 60)  # 30 minutes
+    def send_report(self):
+        ...
+    ```
+  </Accordion>
+
+  <Accordion title="rate_limit">
+    Limits the number of tasks executed in a given time frame. Expressed as `"N/s"`, `"N/m"`, or `"N/h"`. Per-worker, not global.
+
+    ```python
+    @app.task(rate_limit='100/m')
+    def send_email(address, subject):
+        ...
+    ```
+  </Accordion>
+
+  <Accordion title="time_limit and soft_time_limit">
+    `time_limit` (hard) terminates the worker child process after N seconds. `soft_time_limit` raises `SoftTimeLimitExceeded` so the task can clean up before the hard limit fires.
+
+    ```python
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    @app.task(time_limit=120, soft_time_limit=100)
+    def render_video(path):
+        try:
+            do_render(path)
+        except SoftTimeLimitExceeded:
+            save_partial_result()
+    ```
+  </Accordion>
+
+  <Accordion title="acks_late">
+    When `True`, the worker acknowledges the message *after* the task returns instead of just before execution. Required for at-least-once delivery. Make sure your tasks are idempotent when using this.
+
+    ```python
+    @app.task(acks_late=True)
+    def process_payment(payment_id):
+        ...
+    ```
+  </Accordion>
+
+  <Accordion title="ignore_result">
+    Skips storing the task result in the backend. Use this when callers never need the return value to reduce backend load.
+
+    ```python
+    @app.task(ignore_result=True)
+    def fire_and_forget(data):
+        ...
+    ```
+  </Accordion>
+
+  <Accordion title="track_started">
+    Reports the `STARTED` state when a worker begins executing the task. Useful for monitoring long-running tasks.
+
+    ```python
+    @app.task(track_started=True)
+    def long_analysis(dataset_id):
+        ...
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Logging
+
+Use `get_task_logger` to create a logger that automatically includes the task name and unique ID in every log line:
+
+```python
+from celery.utils.log import get_task_logger
+
+logger = get_task_logger(__name__)
+
+@app.task
+def add(x, y):
+    logger.info('Adding %s + %s', x, y)
+    return x + y
+```
+
+<Note>
+Create the logger at module level rather than inside the task function. The worker sets up logging redirection once at startup; creating loggers inside tasks can bypass this setup.
+</Note>
+
+## Retrying tasks
+
+Call `self.retry()` to re-queue the task (requires `bind=True`). `retry()` raises a `Retry` exception internally — no code after it executes:
+
+```python
+@app.task(bind=True)
+def send_twitter_status(self, oauth, tweet):
+    try:
+        twitter = Twitter(oauth)
+        twitter.update_status(tweet)
+    except (Twitter.FailWhaleError, Twitter.LoginError) as exc:
+        raise self.retry(exc=exc)
+```
+
+Override the delay for a specific retry attempt with `countdown`:
+
+```python
+@app.task(bind=True, default_retry_delay=30 * 60)
+def add(self, x, y):
+    try:
+        something_raising()
+    except Exception as exc:
+        # retry in 60 seconds regardless of the default
+        raise self.retry(exc=exc, countdown=60)
+```
+
+### Automatic retries with `autoretry_for`
+
+Declare which exceptions trigger automatic retries without writing try/except blocks:
+
+```python
+from requests.exceptions import RequestException
+
+@app.task(autoretry_for=(RequestException,), retry_kwargs={'max_retries': 5})
+def fetch_url(url):
+    return requests.get(url).json()
+```
+
+### Exponential backoff
+
+Add `retry_backoff=True` to space out retries exponentially (1 s, 2 s, 4 s, 8 s, …), with optional jitter to avoid thundering herd problems:
+
+```python
+from requests.exceptions import RequestException
+
+@app.task(autoretry_for=(RequestException,), retry_backoff=True)
+def call_external_api(payload):
+    ...
+```
+
+Set `retry_backoff_max` (default `600`) to cap the maximum delay and `retry_jitter=False` to disable randomization.
+
+You can also configure retry behaviour on a base class for reuse across tasks:
+
+```python
+class BaseTaskWithRetry(Task):
+    autoretry_for = (TypeError,)
+    max_retries = 5
+    retry_backoff = True
+    retry_backoff_max = 700
+    retry_jitter = False
+```
+
+## Task states
+
+<CardGroup cols={3}>
+  <Card title="PENDING" icon="clock">
+    Waiting for execution, or the task ID is unknown. All unknown IDs are implicitly PENDING.
+  </Card>
+  <Card title="STARTED" icon="play">
+    Task has started. Not reported by default — enable with `track_started=True`.
+  </Card>
+  <Card title="SUCCESS" icon="check">
+    Task executed successfully. Result stored in backend.
+  </Card>
+  <Card title="FAILURE" icon="x">
+    Execution failed. `result` holds the exception, `traceback` holds the stack.
+  </Card>
+  <Card title="RETRY" icon="rotate-ccw">
+    Task is being retried. `result` holds the exception that triggered the retry.
+  </Card>
+  <Card title="REVOKED" icon="ban">
+    Task was revoked before execution or during a running state.
+  </Card>
+</CardGroup>
+
+### Custom states
+
+Use `update_state` to define arbitrary states and attach metadata:
+
+```python
+@app.task(bind=True)
+def upload_files(self, filenames):
+    for i, file in enumerate(filenames):
+        if not self.request.called_directly:
+            self.update_state(
+                state='PROGRESS',
+                meta={'current': i, 'total': len(filenames)}
+            )
+```
+
+## Task idempotency
+
+A task is idempotent when calling it multiple times with the same arguments produces the same result with no unintended side effects. Celery acknowledges messages before execution by default, so a task that crashes part-way through will not be retried automatically unless you enable `acks_late=True`.
+
+<Tip>
+Design tasks to be idempotent wherever possible: check whether work is already done before performing it, use database upserts instead of inserts, and avoid non-reversible side effects in the middle of a task body.
+</Tip>
+
+## Task request context
+
+Inside a bound task, `self.request` exposes metadata about the current execution:
+
+```python
+@app.task(bind=True)
+def dump_context(self, x, y):
+    print('Executing task id {0.id}, args: {0.args!r} kwargs: {0.kwargs!r}'.format(
+            self.request))
+```
+
+Key attributes on `self.request`:
+
+| Attribute | Description |
+|---|---|
+| `id` | Unique task ID |
+| `args` / `kwargs` | Arguments passed to the task |
+| `retries` | Number of retries so far (starts at 0) |
+| `hostname` | Worker node executing the task |
+| `eta` / `expires` | Scheduled time / expiry (UTC) |
+| `is_eager` | `True` if executing in the client process |
+| `delivery_info` | Exchange and routing key used for delivery |
+
+## Error handling
+
+### Expected errors with `throws`
+
+Declare expected errors that should be logged as `INFO` rather than `ERROR` and omit the traceback:
+
+```python
+@app.task(throws=(KeyError, HttpNotFound))
+def get_foo():
+    something()
+```
+
+### Pickleable exceptions
+
+If you use Pickle serialization, custom exceptions must call `Exception.__init__` with all constructor arguments to be serializable:
+
+```python
+# Correct: args are passed to Exception.__init__
+class HttpError(Exception):
+
+    def __init__(self, status_code, headers=None, body=None):
+        self.status_code = status_code
+        self.headers = headers
+        self.body = body
+        super(HttpError, self).__init__(status_code, headers, body)
+```
+
+## Result expiry
+
+Result backends store task state and return values. Always call `.get()` or `.forget()` on every `AsyncResult` to release backend resources:
+
+```python
+result = add.delay(4, 4)
+value = result.get(timeout=10)   # blocks until ready
+# -- or --
+result.forget()                   # discard the result explicitly
+```
+
+<Warning>
+Backends use resources to store and transmit results. Failing to retrieve or forget results can cause unbounded growth in your result backend.
+</Warning>

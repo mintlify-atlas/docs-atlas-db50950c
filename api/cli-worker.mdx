@@ -1,0 +1,342 @@
+---
+title: 'celery worker — Worker Process CLI Flag Reference'
+description: 'Complete flag reference for the celery worker command. Start, configure, and tune Celery worker processes for production task execution.'
+---
+
+The `celery worker` command starts one or more worker processes that consume tasks from your broker. You pass your application module with `-A`, then layer in flags to tune concurrency, pool type, queues, logging, and memory limits. Every flag documented here maps directly to source-verified options in `celery/bin/worker.py`.
+
+<Info>
+  The global `-A` / `--app` flag must come **before** the `worker` subcommand, not after it. Use `celery -A proj worker …`, not `celery worker -A proj …`.
+</Info>
+
+## Basic usage
+
+```bash
+celery -A proj worker --loglevel=INFO
+```
+
+Replace `proj` with your Celery application module or the dotted path to your `Celery` instance (e.g., `proj.celery:app`).
+
+## Quick-start examples
+
+<CodeGroup>
+
+```bash Minimal startup
+celery -A proj worker --loglevel=INFO
+```
+
+```bash High-priority queue only
+celery -A proj worker --loglevel=INFO --queues=hipri,lopri
+```
+
+```bash Fixed concurrency
+celery -A proj worker --concurrency=4
+```
+
+```bash Eventlet pool (high I/O concurrency)
+celery -A proj worker --concurrency=1000 --pool=eventlet
+```
+
+```bash Autoscaling between 2 and 10 workers
+celery -A proj worker --autoscale=10,2
+```
+
+```bash Run as a background daemon
+celery -A proj worker --detach --logfile=/var/log/celery/worker.log --pidfile=/var/run/celery/worker.pid
+```
+
+</CodeGroup>
+
+## Worker options
+
+<ParamField path="--hostname" type="string" placeholder="w1@%h">
+  Set a custom node name for this worker. Supports the following expansion tokens:
+  - `%h` — full hostname
+  - `%n` — node name (name part only)
+  - `%d` — domain
+
+  Short form: `-n`. Defaults to `celery@<hostname>`.
+</ParamField>
+
+<ParamField path="--detach" type="boolean" default="false">
+  Start the worker as a background daemon. Use `--logfile` and `--pidfile` together with this flag so you can monitor and stop the process later.
+
+  Short form: `-D`.
+</ParamField>
+
+<ParamField path="--loglevel" type="string" default="WARNING">
+  Set the logging verbosity. Accepted values (case-insensitive):
+
+  | Level | When to use |
+  |-------|-------------|
+  | `DEBUG` | Detailed tracing for development |
+  | `INFO` | Standard production output |
+  | `WARNING` | Default — only problems and above |
+  | `ERROR` | Errors only |
+  | `CRITICAL` | Fatal conditions only |
+
+  Short form: `-l`.
+</ParamField>
+
+<ParamField path="--statedb" type="string" placeholder="/var/run/celery/worker.db">
+  Path to the persistent state database. The `.db` extension may be appended automatically. Use this when you need the worker to remember revoked tasks across restarts.
+
+  Short form: `-S`. Falls back to `worker_state_db` from your app config when not set.
+</ParamField>
+
+<ParamField path="--optimization" type="string" default="default">
+  Apply an execution optimization profile. Choices:
+  - `default` — standard scheduling
+  - `fair` — distribute tasks fairly across all worker processes
+</ParamField>
+
+<ParamField path="--prefetch-multiplier" type="integer">
+  Override the number of messages each worker process prefetches from the broker at once. Falls back to `worker_prefetch_multiplier` (default `4`) when not set. Set to `1` to disable prefetch and process tasks one at a time.
+</ParamField>
+
+<ParamField path="--disable-prefetch" type="boolean" default="false">
+  Disable broker-level message prefetching entirely. The worker fetches a task only when a process slot is free. Requires a Redis broker.
+</ParamField>
+
+## Pool options
+
+<ParamField path="--concurrency" type="integer">
+  Number of worker processes (or threads/greenlets, depending on pool) to start. Defaults to the number of logical CPUs on the host.
+
+  Short form: `-c`.
+</ParamField>
+
+<ParamField path="--pool" type="string" default="prefork">
+  Execution pool implementation. Available choices:
+
+  Short form: `-P`.
+</ParamField>
+
+<Tabs>
+  <Tab title="prefork">
+    **Default.** Forks a pool of OS processes. Best for CPU-bound work and tasks that may leak memory, since each child is fully isolated.
+
+    ```bash
+    celery -A proj worker --pool=prefork --concurrency=4
+    ```
+  </Tab>
+  <Tab title="eventlet">
+    Cooperative greenlet pool using [Eventlet](https://eventlet.net). Ideal for high-concurrency I/O-bound tasks (HTTP calls, DB queries). Requires `pip install eventlet`.
+
+    ```bash
+    celery -A proj worker --pool=eventlet --concurrency=1000
+    ```
+  </Tab>
+  <Tab title="gevent">
+    Cooperative greenlet pool using [Gevent](http://www.gevent.org). Similar to Eventlet but uses libev/libuv. Requires `pip install gevent`.
+
+    ```bash
+    celery -A proj worker --pool=gevent --concurrency=500
+    ```
+  </Tab>
+  <Tab title="threads">
+    OS thread pool. Useful when you need shared memory between tasks and your code releases the GIL.
+
+    ```bash
+    celery -A proj worker --pool=threads --concurrency=8
+    ```
+  </Tab>
+  <Tab title="solo">
+    Single-threaded, no subprocess. Runs tasks synchronously in the main process. Useful for debugging and environments where forking is unavailable.
+
+    ```bash
+    celery -A proj worker --pool=solo
+    ```
+  </Tab>
+</Tabs>
+
+<ParamField path="--task-events" type="boolean" default="false">
+  Emit task lifecycle events (`task-sent`, `task-received`, `task-started`, `task-succeeded`, `task-failed`, etc.) so monitors like Flower can observe worker activity.
+
+  Short forms: `-E`, `--events`.
+</ParamField>
+
+<ParamField path="--time-limit" type="float">
+  Hard time limit in seconds for each task. If a task runs longer than this, the worker process executing it is killed and replaced. Use `--soft-time-limit` for a gentler first warning.
+</ParamField>
+
+<ParamField path="--soft-time-limit" type="float">
+  Soft time limit in seconds. Raises a `SoftTimeLimitExceeded` exception in the task, giving it a chance to clean up before the hard limit kills the process.
+</ParamField>
+
+<ParamField path="--max-tasks-per-child" type="integer">
+  Maximum number of tasks a worker child process executes before it is terminated and replaced by a fresh one. Useful for containing memory leaks in tasks or third-party libraries.
+</ParamField>
+
+<ParamField path="--max-memory-per-child" type="integer">
+  Maximum RSS memory in **KiB** a child process may consume. When a task completes and the child exceeds this limit, the child is replaced. The task itself is not interrupted mid-flight.
+
+  Default: no limit.
+</ParamField>
+
+## Queue options
+
+<ParamField path="--queues" type="string" placeholder="hipri,default,lopri">
+  Comma-separated list of queues this worker will consume from. Queues that do not exist are created automatically (controlled by `task_create_missing_queues`).
+
+  Short form: `-Q`.
+</ParamField>
+
+<ParamField path="--exclude-queues" type="string" placeholder="celery">
+  Comma-separated list of queues to explicitly ignore, even if your app configuration would otherwise include them.
+
+  Short form: `-X`.
+</ParamField>
+
+<ParamField path="--include" type="string" placeholder="myapp.tasks,otherapp.tasks">
+  Comma-separated list of additional Python modules to import on startup. Equivalent to adding entries to `imports` in your Celery config.
+
+  Short form: `-I`.
+</ParamField>
+
+<ParamField path="--purge" type="boolean" default="false">
+  Discard all waiting tasks in the configured queues before starting. Also available as `--discard`.
+
+  <Warning>This action is irreversible. All pending messages in the queues are deleted.</Warning>
+</ParamField>
+
+## Features
+
+<ParamField path="--autoscale" type="string" placeholder="10,2">
+  Enable autoscaling between a minimum and maximum number of concurrent worker processes. Format: `<max>,<min>`.
+
+  ```bash
+  # Scale between 2 and 10 workers based on queue depth
+  celery -A proj worker --autoscale=10,2
+  ```
+</ParamField>
+
+<ParamField path="--without-gossip" type="boolean" default="false">
+  Disable inter-worker gossip (peer discovery events). Reduces network overhead when you have many workers and do not use features that require worker-to-worker awareness.
+</ParamField>
+
+<ParamField path="--without-mingle" type="boolean" default="false">
+  Disable the startup synchronization step where workers exchange state. Speeds up worker startup time at the cost of not inheriting the revoked-task set from peers.
+</ParamField>
+
+<ParamField path="--without-heartbeat" type="boolean" default="false">
+  Disable periodic heartbeat events. Reduces broker traffic in large deployments where heartbeats are not needed by your monitoring stack.
+</ParamField>
+
+<ParamField path="--heartbeat-interval" type="integer">
+  Override the heartbeat interval in seconds. Only meaningful when heartbeats are enabled (i.e., `--without-heartbeat` is not set).
+</ParamField>
+
+## Embedded beat options
+
+<ParamField path="--beat" type="boolean" default="false">
+  Run the `celery beat` periodic scheduler embedded inside this worker process. Convenient for development or single-server deployments.
+
+  Short form: `-B`.
+
+  <Warning>
+    Never run embedded beat in a multi-worker deployment. Only one beat scheduler should be running at a time across your entire cluster. Use a dedicated `celery beat` process in production.
+  </Warning>
+</ParamField>
+
+<ParamField path="--schedule-filename" type="string" default="celerybeat-schedule">
+  Path to the schedule database file used by the embedded beat scheduler.
+
+  Short forms: `-s`, `--schedule`. Falls back to `beat_schedule_filename` from your app config.
+</ParamField>
+
+<ParamField path="--scheduler" type="string">
+  Scheduler class for the embedded beat scheduler. Falls back to `beat_scheduler` from your app config (default: `celery.beat:PersistentScheduler`).
+</ParamField>
+
+## Global options (apply to all subcommands)
+
+These flags are set on the `celery` parent command, before `worker`:
+
+<ParamField path="-A / --app" type="string" required>
+  Dotted path to the Celery application instance. Examples: `proj`, `proj.celery`, `proj.celery:app`.
+
+  Environment variable: `CELERY_APP`.
+</ParamField>
+
+<ParamField path="-b / --broker" type="string">
+  Broker URL, overriding `broker_url` from your config.
+
+  Environment variable: `CELERY_BROKER_URL`.
+</ParamField>
+
+<ParamField path="--logfile" type="string">
+  Path to write log output. Supports `%n` (nodename), `%i` (process index), and `%I` (prefixed process index) tokens for per-process log files.
+</ParamField>
+
+<ParamField path="--pidfile" type="string">
+  Write the worker PID to this file. Required when using `--detach`. Supports the same `%n` token as `--logfile`.
+</ParamField>
+
+<ParamField path="--uid" type="string">
+  Drop privileges to this user after startup.
+</ParamField>
+
+<ParamField path="--gid" type="string">
+  Drop privileges to this group after startup.
+</ParamField>
+
+## Environment variables
+
+The `celery` CLI respects the `CELERY_` prefix for all global options. Worker behaviour is also influenced by several runtime environment variables:
+
+| Variable | Description |
+|----------|-------------|
+| `CELERY_APP` | Default application module (same as `-A`) |
+| `CELERY_BROKER_URL` | Broker connection URL (same as `-b`) |
+| `CELERY_RESULT_BACKEND` | Result backend URL |
+| `CELERY_CONFIG_MODULE` | Python module to load configuration from |
+| `C_FAKEFORK` | Set to any value to simulate `--detach` without actually forking (useful for containerised deployments) |
+
+## Common patterns
+
+<AccordionGroup>
+  <Accordion title="Running multiple workers on one host">
+    Give each worker a unique hostname to avoid node name collisions:
+
+    ```bash
+    celery -A proj worker --hostname=w1@%h --queues=hipri --loglevel=INFO
+    celery -A proj worker --hostname=w2@%h --queues=default --loglevel=INFO
+    ```
+  </Accordion>
+
+  <Accordion title="Restricting memory growth in long-running deployments">
+    Combine `--max-tasks-per-child` with `--max-memory-per-child` for defence-in-depth:
+
+    ```bash
+    celery -A proj worker \
+      --max-tasks-per-child=500 \
+      --max-memory-per-child=200000 \
+      --loglevel=INFO
+    ```
+
+    `--max-memory-per-child` is in KiB, so `200000` ≈ 195 MiB.
+  </Accordion>
+
+  <Accordion title="High-throughput I/O with Eventlet">
+    ```bash
+    pip install eventlet
+    celery -A proj worker --pool=eventlet --concurrency=500 --loglevel=INFO
+    ```
+
+    Eventlet patches the standard library at import time — make sure you import Celery before any other networking libraries, or configure Eventlet monkey-patching in your app entry point.
+  </Accordion>
+
+  <Accordion title="Containerised worker (Docker / Kubernetes)">
+    Avoid `--detach` inside containers; let the process run in the foreground so the container runtime manages the lifecycle:
+
+    ```bash
+    celery -A proj worker \
+      --loglevel=INFO \
+      --without-gossip \
+      --without-mingle \
+      --without-heartbeat \
+      --concurrency=2
+    ```
+  </Accordion>
+</AccordionGroup>

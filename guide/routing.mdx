@@ -1,0 +1,354 @@
+---
+title: "Routing Tasks to Queues in Celery"
+description: "Control which workers execute which tasks using task_queues, task_routes, exchange types, priority queues, and the -Q worker flag."
+---
+
+By default, every Celery task goes into a single queue named `celery`. Routing lets you direct specific task types to dedicated queues so that different workers — potentially on different machines — handle different workloads. You can use automatic routing for simple cases, or define explicit queues with custom exchanges and routing keys for full AMQP control.
+
+## Automatic routing
+
+The simplest form of routing uses `task_routes` together with `task_create_missing_queues` (enabled by default). Celery creates any queue named in a route automatically, so you don't need to declare it in `task_queues`.
+
+```python
+# celeryconfig.py
+task_routes = {'feed.tasks.import_feed': {'queue': 'feeds'}}
+```
+
+With this configuration, `feed.tasks.import_feed` goes to the `feeds` queue; every other task goes to the default `celery` queue.
+
+You can use glob patterns to match an entire namespace:
+
+```python
+app.conf.task_routes = {'feed.tasks.*': {'queue': 'feeds'}}
+```
+
+If match order matters, use the list-of-tuples format (routes are evaluated in order, stopping at the first match):
+
+```python
+import re
+
+task_routes = ([
+    ('feed.tasks.*', {'queue': 'feeds'}),
+    ('web.tasks.*', {'queue': 'web'}),
+    (re.compile(r'(video|image)\.tasks\..*'), {'queue': 'media'}),
+],)
+```
+
+<Note>
+  When `task_routes` is a list of tuples, wrap it in a one-element tuple so the setting contains a sequence of routers: `task_routes = ([...],)`.
+</Note>
+
+### Changing the default queue name
+
+```python
+app.conf.task_default_queue = 'default'
+```
+
+### Starting workers that consume from specific queues
+
+Use the `-Q` flag to tell a worker which queues to consume:
+
+```bash
+# Only the feeds queue
+celery -A proj worker -Q feeds
+
+# Both feeds and the default queue
+celery -A proj worker -Q feeds,celery
+```
+
+---
+
+## Manual routing with explicit queues
+
+For full control over exchanges and routing keys, declare your queues explicitly in `task_queues` using `kombu.Queue`:
+
+```python
+from kombu import Exchange, Queue
+
+default_exchange = Exchange('default', type='direct')
+media_exchange = Exchange('media', type='direct')
+
+app.conf.task_queues = (
+    Queue('default', default_exchange, routing_key='default'),
+    Queue('videos',  media_exchange,   routing_key='media.video'),
+    Queue('images',  media_exchange,   routing_key='media.image'),
+)
+app.conf.task_default_queue = 'default'
+app.conf.task_default_exchange = 'default'
+app.conf.task_default_routing_key = 'default'
+```
+
+Tasks that don't match any route go to `task_default_queue`. The `task_default_exchange` and `task_default_exchange_type` values are used as defaults for entries in `task_queues` that don't set those fields explicitly.
+
+### Multiple bindings on one queue
+
+```python
+from kombu import Exchange, Queue, binding
+
+media_exchange = Exchange('media', type='direct')
+
+app.conf.task_queues = (
+    Queue('media', [
+        binding(media_exchange, routing_key='media.video'),
+        binding(media_exchange, routing_key='media.image'),
+    ]),
+)
+```
+
+---
+
+## task_routes — directing tasks to queues
+
+The task destination is resolved in this order:
+
+1. Arguments passed to `Task.apply_async` (highest priority)
+2. Routing attributes on the `Task` class
+3. Routers in `task_routes`
+
+### Dictionary format
+
+```python
+task_routes = {
+    'myapp.tasks.compress_video': {
+        'queue': 'video',
+        'routing_key': 'video.compress',
+    },
+}
+```
+
+### Router function format
+
+A router function receives `(name, args, kwargs, options, task=None, **kw)` and returns a dict of routing options, or `None` to pass to the next router:
+
+```python
+def route_task(name, args, kwargs, options, task=None, **kw):
+    if name == 'myapp.tasks.compress_video':
+        return {
+            'exchange': 'video',
+            'exchange_type': 'topic',
+            'routing_key': 'video.compress',
+        }
+
+task_routes = (route_task,)
+```
+
+You can also reference routers by dotted import path:
+
+```python
+task_routes = ('myapp.routers.route_task',)
+```
+
+### Combining multiple routers
+
+Routers are evaluated in order; the first one to return a non-`None` value wins:
+
+```python
+task_routes = [
+    route_task,
+    {
+        'myapp.tasks.compress_video': {
+            'queue': 'video',
+            'routing_key': 'video.compress',
+        },
+    },
+]
+```
+
+### Routing with priority
+
+```python
+task_routes = {
+    'myapp.tasks.compress_video': {
+        'queue': 'video',
+        'routing_key': 'video.compress',
+        'priority': 10,
+    },
+}
+```
+
+You can also set priority per-call:
+
+```python
+task.apply_async(priority=5)
+```
+
+---
+
+## Priority queues
+
+<Tabs>
+  <Tab title="RabbitMQ">
+    With RabbitMQ, **higher numbers mean higher priority** (0–9 scale, matching the broker's native `x-max-priority` semantics).
+
+    Declare a priority-capable queue by setting `x-max-priority`:
+
+    ```python
+    from kombu import Exchange, Queue
+
+    app.conf.task_queues = [
+        Queue('tasks', Exchange('tasks'), routing_key='tasks',
+              queue_arguments={'x-max-priority': 10}),
+    ]
+    ```
+
+    Set a cluster-wide default max priority:
+
+    ```python
+    app.conf.task_queue_max_priority = 10
+    ```
+
+    Set a default priority for all tasks:
+
+    ```python
+    app.conf.task_default_priority = 5
+    ```
+  </Tab>
+
+  <Tab title="Redis">
+    With Redis, **priority 0 is the highest** and priority 9 is the lowest — the opposite of RabbitMQ. This is a consequence of how Celery implements priorities on top of Redis lists.
+
+    Enable priority ordering:
+
+    ```python
+    app.conf.broker_transport_options = {
+        'queue_order_strategy': 'priority',
+    }
+    ```
+
+    By default, 10 priority levels are consolidated into 4 lists to save resources. Customize the number of levels and separator:
+
+    ```python
+    app.conf.broker_transport_options = {
+        'priority_steps': list(range(10)),
+        'sep': ':',
+        'queue_order_strategy': 'priority',
+    }
+    ```
+
+    This produces these internal queue names:
+
+    ```python
+    ['celery', 'celery:1', 'celery:2', 'celery:3', 'celery:4',
+     'celery:5', 'celery:6', 'celery:7', 'celery:8', 'celery:9']
+    ```
+
+    <Warning>
+      Redis priority is approximate. Because workers prefetch messages, tasks submitted at nearly the same time may execute slightly out of priority order. Reduce `worker_prefetch_multiplier` to `1` to improve responsiveness.
+    </Warning>
+  </Tab>
+</Tabs>
+
+---
+
+## Exchange types
+
+Celery uses [kombu](https://github.com/celery/kombu) to communicate with the broker. For AMQP brokers like RabbitMQ, three exchange types are particularly useful:
+
+<CardGroup cols={3}>
+  <Card title="Direct" icon="arrow-right">
+    Routes messages to queues whose binding key exactly matches the routing key. The default and most common type.
+  </Card>
+
+  <Card title="Topic" icon="filter">
+    Routes messages using dot-separated words with wildcards: `*` matches a single word, `#` matches zero or more words. Useful for hierarchical routing like `usa.news` or `media.video.*`.
+  </Card>
+
+  <Card title="Fanout" icon="share-nodes">
+    Delivers a copy of every message to every bound queue regardless of routing key. Use `kombu.common.Broadcast` for broadcast routing in Celery.
+  </Card>
+</CardGroup>
+
+### Full queue configuration example
+
+```python
+from kombu import Exchange, Queue
+
+app.conf.task_queues = (
+    Queue('default', Exchange('default'), routing_key='default'),
+    Queue('videos',  Exchange('media'),   routing_key='media.video'),
+    Queue('images',  Exchange('media'),   routing_key='media.image'),
+)
+app.conf.task_default_queue = 'default'
+app.conf.task_default_exchange_type = 'direct'
+app.conf.task_default_routing_key = 'default'
+```
+
+### Topic exchange example
+
+```python
+from kombu import Queue
+
+app.conf.task_default_queue = 'default'
+app.conf.task_queues = (
+    Queue('default',    routing_key='task.#'),
+    Queue('feed_tasks', routing_key='feed.#'),
+)
+app.conf.task_default_exchange = 'tasks'
+app.conf.task_default_exchange_type = 'topic'
+app.conf.task_default_routing_key = 'task.default'
+```
+
+---
+
+## Broadcast routing
+
+Use `kombu.common.Broadcast` to deliver a task to every worker consuming from a queue:
+
+```python
+from kombu.common import Broadcast
+
+app.conf.task_queues = (Broadcast('broadcast_tasks'),)
+app.conf.task_routes = {
+    'tasks.reload_cache': {
+        'queue': 'broadcast_tasks',
+        'exchange': 'broadcast_tasks',
+    }
+}
+```
+
+<Warning>
+  When using broadcast routing, multiple workers will execute the same task and each will produce a result with the same task ID. Set `task.ignore_result = True` on broadcast tasks to avoid result-store conflicts.
+</Warning>
+
+Broadcast tasks also work with `celery beat` schedules:
+
+```python
+from kombu.common import Broadcast
+from celery.schedules import crontab
+
+app.conf.task_queues = (Broadcast('broadcast_tasks'),)
+
+app.conf.beat_schedule = {
+    'reload-cache-every-3-hours': {
+        'task': 'tasks.reload_cache',
+        'schedule': crontab(minute=0, hour='*/3'),
+        'options': {'exchange': 'broadcast_tasks'},
+    },
+}
+```
+
+---
+
+## Transient (non-durable) queues
+
+For tasks where it's acceptable to lose messages on a broker restart, use transient queues to avoid the overhead of disk writes:
+
+```python
+from kombu import Exchange, Queue
+
+task_queues = (
+    Queue('celery', routing_key='celery'),
+    Queue('transient', Exchange('transient', delivery_mode=1),
+          routing_key='transient', durable=False),
+)
+```
+
+Or specify `delivery_mode` per-task via `task_routes`:
+
+```python
+task_routes = {
+    'proj.tasks.add': {'queue': 'celery', 'delivery_mode': 'transient'}
+}
+```
+
+`delivery_mode=1` means messages are never written to disk; `delivery_mode=2` (the default) means they can be persisted.

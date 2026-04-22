@@ -1,0 +1,583 @@
+---
+title: 'Celery Configuration Reference — All Settings'
+description: 'All Celery configuration settings with types, defaults, and examples — broker, task, result backend, worker, beat scheduler, and queue routing options.'
+---
+
+Celery is configured through a flat namespace of lowercase settings. You can apply them directly to an `app.conf` object, load them from a dedicated Python module, or (in Django projects) read them from `settings.py` under a `CELERY_` prefix. Every setting documented here is sourced from `celery/app/defaults.py`.
+
+## How to apply configuration
+
+<Tabs>
+  <Tab title="Inline (app.conf)">
+    ```python
+    from celery import Celery
+
+    app = Celery('proj')
+
+    app.conf.update(
+        broker_url='redis://localhost:6379/0',
+        result_backend='redis://localhost:6379/1',
+        task_serializer='json',
+        result_serializer='json',
+        accept_content=['json'],
+        timezone='UTC',
+        enable_utc=True,
+    )
+    ```
+  </Tab>
+  <Tab title="Config module">
+    ```python
+    # proj/celeryconfig.py
+    broker_url = 'amqp://guest:guest@localhost:5672//'
+    result_backend = 'redis://localhost:6379/0'
+    task_serializer = 'json'
+    accept_content = ['json']
+    timezone = 'UTC'
+    enable_utc = True
+    ```
+
+    ```python
+    # proj/celery.py
+    app.config_from_object('proj.celeryconfig')
+    ```
+  </Tab>
+  <Tab title="Django settings">
+    ```python
+    # proj/settings.py
+    CELERY_BROKER_URL = 'redis://localhost:6379/0'
+    CELERY_RESULT_BACKEND = 'redis://localhost:6379/1'
+    CELERY_TASK_SERIALIZER = 'json'
+    CELERY_ACCEPT_CONTENT = ['json']
+    CELERY_TIMEZONE = 'UTC'
+    CELERY_ENABLE_UTC = True
+    ```
+
+    ```python
+    # proj/celery.py
+    app.config_from_object('django.conf:settings', namespace='CELERY')
+    ```
+
+    <Note>
+      When using a Django namespace, all setting names are uppercased and prefixed with `CELERY_` in `settings.py`. The Python API always uses the lowercase form documented here.
+    </Note>
+  </Tab>
+</Tabs>
+
+---
+
+## Broker settings
+
+Settings that control how Celery connects to the message broker.
+
+<ParamField path="broker_url" type="string" default="None">
+  The URL of the message broker. This is the most important configuration setting. Celery supports several transport schemes:
+
+  ```python
+  # RabbitMQ (AMQP)
+  broker_url = 'amqp://user:pass@localhost:5672/vhost'
+
+  # Redis (database 0)
+  broker_url = 'redis://localhost:6379/0'
+
+  # Redis with password
+  broker_url = 'redis://:password@localhost:6379/0'
+
+  # Amazon SQS
+  broker_url = 'sqs://AWS_ACCESS_KEY:AWS_SECRET_KEY@'
+
+  # In-memory (testing only)
+  broker_url = 'memory://'
+  ```
+</ParamField>
+
+<ParamField path="broker_transport_options" type="dict" default="{}">
+  A dictionary of additional keyword arguments passed to the underlying transport. Use this to configure transport-specific options such as queue visibility timeouts for SQS or socket options for Redis.
+
+  ```python
+  # SQS visibility timeout
+  broker_transport_options = {'visibility_timeout': 3600}
+
+  # Redis socket timeout
+  broker_transport_options = {'socket_timeout': 5.0}
+  ```
+</ParamField>
+
+<ParamField path="broker_connection_retry" type="boolean" default="True">
+  Automatically retry lost broker connections after the initial connection is established. Set to `False` to surface connection errors immediately.
+</ParamField>
+
+<ParamField path="broker_connection_retry_on_startup" type="boolean" default="None">
+  Retry connecting to the broker on worker startup if the broker is not immediately available. When `None`, Celery emits a deprecation warning and behaves as `True`. Explicitly set this to suppress the warning.
+
+  ```python
+  broker_connection_retry_on_startup = True
+  ```
+</ParamField>
+
+<ParamField path="broker_connection_max_retries" type="integer" default="100">
+  Maximum number of reconnection attempts before giving up. Set to `0` for unlimited retries.
+</ParamField>
+
+<ParamField path="broker_connection_timeout" type="float" default="4">
+  Seconds to wait when establishing a new broker connection before raising a timeout error.
+</ParamField>
+
+<ParamField path="broker_pool_limit" type="integer" default="10">
+  Maximum number of broker connections kept in the connection pool. Set to `None` to disable pooling (a new connection is opened for every use). Reduce this if your broker enforces per-client connection limits.
+</ParamField>
+
+<ParamField path="broker_pool_acquire_timeout" type="float" default="None">
+  Seconds to wait when acquiring a connection from the pool before raising a timeout. `None` means wait indefinitely.
+</ParamField>
+
+<ParamField path="broker_heartbeat" type="integer" default="120">
+  AMQP heartbeat interval in seconds. The client sends heartbeats to detect dead connections. Set to `0` to disable heartbeats (some firewalls require this).
+</ParamField>
+
+<ParamField path="broker_use_ssl" type="boolean" default="False">
+  Enable SSL for the broker connection. For advanced SSL options (certificates, keys) pass a dict instead of a boolean.
+
+  ```python
+  broker_use_ssl = {
+      'keyfile': '/var/ssl/private/worker-key.pem',
+      'certfile': '/var/ssl/amqp-server-cert.pem',
+      'ca_certs': '/var/ssl/myca-bundle.pem',
+      'cert_reqs': ssl.CERT_REQUIRED,
+  }
+  ```
+</ParamField>
+
+<ParamField path="broker_failover_strategy" type="string" default="None">
+  Strategy for selecting which URL to connect to when `broker_url` contains multiple broker URLs. Accepts `'round-robin'` or `'shuffle'`. Defaults to `round-robin` if not set and multiple URLs are provided.
+</ParamField>
+
+---
+
+## Task settings
+
+Settings that govern how tasks are serialized, executed, acknowledged, and timed.
+
+<ParamField path="task_serializer" type="string" default="json">
+  Default serialization format for task messages. Options: `json`, `pickle`, `yaml`, `msgpack`, or any custom serializer registered with kombu.
+
+  <Warning>
+    `pickle` allows arbitrary Python objects in task arguments but is a security risk if untrusted parties can publish tasks. Stick to `json` in production.
+  </Warning>
+</ParamField>
+
+<ParamField path="task_compression" type="string" default="None">
+  Compress task messages before publishing. Options: `gzip`, `bzip2`, or any codec registered with kombu. `None` means no compression.
+</ParamField>
+
+<ParamField path="accept_content" type="list" default="['json']">
+  Whitelist of content types (serializer names or MIME types) that workers will accept. Messages with any other content type are discarded with an error.
+
+  ```python
+  accept_content = ['json']
+  # or equivalently
+  accept_content = ['application/json']
+  ```
+</ParamField>
+
+<ParamField path="task_always_eager" type="boolean" default="False">
+  When `True`, all tasks are executed locally in the calling process instead of being sent to a worker. Useful in tests to avoid needing a running broker and worker.
+
+  <Tip>
+    Use `task_always_eager = True` in your Django / pytest test settings and pair it with `task_eager_propagates = True` to surface task exceptions directly in your test assertions.
+  </Tip>
+</ParamField>
+
+<ParamField path="task_store_eager_result" type="boolean" default="False">
+  When `task_always_eager = True`, also store the result in the result backend so callers can retrieve it via `AsyncResult`. Has no effect when `task_always_eager` is `False`.
+</ParamField>
+
+<ParamField path="task_eager_propagates" type="boolean" default="False">
+  When `task_always_eager = True`, re-raise task exceptions in the caller instead of returning a failed `AsyncResult`. Simplifies test assertions.
+</ParamField>
+
+<ParamField path="task_acks_late" type="boolean" default="False">
+  Acknowledge the task message **after** the task has been executed, rather than just before. If the worker crashes mid-task, the message is re-queued and retried by another worker.
+
+  <Note>
+    Enabling `task_acks_late` together with `task_reject_on_worker_lost` ensures tasks are re-queued when a worker process unexpectedly dies during execution.
+  </Note>
+</ParamField>
+
+<ParamField path="task_reject_on_worker_lost" type="boolean" default="None">
+  When `True` and `task_acks_late` is `True`, reject the task message (instead of acknowledging it) if the executing worker process is terminated before the task completes, causing the message to be re-queued.
+</ParamField>
+
+<ParamField path="task_acks_on_failure_or_timeout" type="boolean" default="True">
+  **Deprecated in 6.0, to be removed in 7.0.** Use `task_acks_on_failure` and `task_acks_on_timeout` instead. When `True`, acknowledge the task message even if the task fails or times out.
+</ParamField>
+
+<ParamField path="task_acks_on_failure" type="boolean" default="None">
+  Acknowledge the task message when the task raises an unhandled exception. When `None`, inherits the legacy `task_acks_on_failure_or_timeout` value.
+</ParamField>
+
+<ParamField path="task_acks_on_timeout" type="boolean" default="None">
+  Acknowledge the task message when the task exceeds its time limit. When `None`, inherits the legacy `task_acks_on_failure_or_timeout` value.
+</ParamField>
+
+<ParamField path="task_time_limit" type="float" default="None">
+  Hard time limit in seconds for task execution. The worker process is killed if a task exceeds this duration. Overridable per-task with `@app.task(time_limit=...)`.
+</ParamField>
+
+<ParamField path="task_soft_time_limit" type="float" default="None">
+  Soft time limit in seconds. Raises `SoftTimeLimitExceeded` in the task, giving it a chance to clean up. Overridable per-task with `@app.task(soft_time_limit=...)`.
+</ParamField>
+
+<ParamField path="task_ignore_result" type="boolean" default="False">
+  Do not store task results in the result backend. Reduces result backend load when callers never need to inspect outcomes.
+</ParamField>
+
+<ParamField path="task_track_started" type="boolean" default="False">
+  Update the task state to `STARTED` when a worker begins executing it. Useful for long-running tasks where you want to distinguish "queued" from "running" in your monitoring.
+</ParamField>
+
+<ParamField path="task_default_rate_limit" type="string" default="None">
+  Default rate limit for all tasks that do not define their own. Format: `'N/s'`, `'N/m'`, or `'N/h'`. `None` means no limit.
+</ParamField>
+
+<ParamField path="task_publish_retry" type="boolean" default="True">
+  Retry publishing task messages to the broker if the publish fails due to a connection error.
+</ParamField>
+
+<ParamField path="task_publish_retry_policy" type="dict">
+  Controls how task-publish retries behave. Default:
+
+  ```python
+  task_publish_retry_policy = {
+      'max_retries': 3,
+      'interval_start': 0,
+      'interval_step': 0.2,
+      'interval_max': 1,
+  }
+  ```
+</ParamField>
+
+<ParamField path="task_annotations" type="any" default="None">
+  Apply attributes to task classes at configuration time. Accepts a dict mapping task names to attribute dicts, or a list of annotation objects.
+
+  ```python
+  task_annotations = {
+      'proj.tasks.add': {'rate_limit': '10/s'},
+      '*': {'time_limit': 30},
+  }
+  ```
+</ParamField>
+
+---
+
+## Result backend settings
+
+Settings that control how and where task results are stored.
+
+<ParamField path="result_backend" type="string" default="None">
+  URL of the result storage backend. When `None`, results are discarded. Common backends:
+
+  ```python
+  # Redis
+  result_backend = 'redis://localhost:6379/1'
+
+  # RabbitMQ (AMQP result backend)
+  result_backend = 'rpc://'
+
+  # SQLAlchemy (PostgreSQL)
+  result_backend = 'db+postgresql://user:pass@localhost/mydb'
+
+  # Django ORM (requires django-celery-results)
+  result_backend = 'django-db'
+
+  # Amazon S3
+  result_backend = 's3://my-bucket/celery-results/'
+  ```
+</ParamField>
+
+<ParamField path="result_expires" type="float" default="86400.0">
+  Seconds (or a `timedelta`) after which stored results are eligible for expiry. Defaults to 1 day (86400 seconds). Set to `None` to disable expiry. Many backends (Redis, AMQP) apply this automatically; relational databases require periodic cleanup via `celery beat` and `celery.backend_cleanup`.
+</ParamField>
+
+<ParamField path="result_serializer" type="string" default="json">
+  Serialization format for result payloads stored in the backend. Follows the same options as `task_serializer`.
+</ParamField>
+
+<ParamField path="result_compression" type="string" default="None">
+  Compress result payloads before storing them. Options: `gzip`, `bzip2`. `None` means no compression.
+</ParamField>
+
+<ParamField path="result_extended" type="boolean" default="False">
+  Store additional metadata with each result: `args`, `kwargs`, `worker`, `retries`, `queue`, and `date_done`. Useful for auditing but increases result storage size.
+</ParamField>
+
+<ParamField path="result_cache_max" type="integer" default="-1">
+  Maximum number of results to cache in memory locally. `-1` means no limit. When the limit is reached, the oldest cached results are evicted.
+</ParamField>
+
+<ParamField path="result_accept_content" type="list" default="None">
+  Whitelist of content types accepted when reading results from the backend. When `None`, inherits `accept_content`.
+</ParamField>
+
+<ParamField path="result_backend_transport_options" type="dict" default="{}">
+  Extra keyword arguments passed to the result backend transport. Use for transport-specific tuning (e.g., Redis socket options, S3 client config).
+</ParamField>
+
+---
+
+## Worker settings
+
+Settings that control worker process behaviour, memory, and prefetching.
+
+<ParamField path="worker_concurrency" type="integer" default="None">
+  Number of worker processes (or threads/greenlets) to start. Defaults to the number of logical CPUs on the host when not set.
+</ParamField>
+
+<ParamField path="worker_pool" type="string" default="prefork">
+  Default pool implementation. Overridden at startup by `celery worker --pool`. Options: `prefork`, `eventlet`, `gevent`, `threads`, `solo`.
+</ParamField>
+
+<ParamField path="worker_prefetch_multiplier" type="integer" default="4">
+  Number of messages a worker process prefetches per actual concurrency slot. For example, with `--concurrency=4` and `worker_prefetch_multiplier=4`, up to 16 messages are prefetched. Set to `1` to process one task at a time per slot.
+</ParamField>
+
+<ParamField path="worker_disable_prefetch" type="boolean" default="False">
+  Disable broker prefetching entirely. The worker fetches only when a process slot is free. Requires a Redis broker.
+</ParamField>
+
+<ParamField path="worker_max_tasks_per_child" type="integer" default="None">
+  Maximum number of tasks a pool child process may execute before being replaced by a fresh one. Use this to contain memory leaks. `None` means no limit.
+</ParamField>
+
+<ParamField path="worker_max_memory_per_child" type="integer" default="None">
+  Maximum RSS memory in **KiB** a child process may consume. When a task completes and the child exceeds this limit, the child is replaced. `None` means no limit.
+
+  ```python
+  worker_max_memory_per_child = 200_000  # ~195 MiB
+  ```
+</ParamField>
+
+<ParamField path="worker_send_task_events" type="boolean" default="False">
+  Emit task-related events (`task-sent`, `task-received`, `task-started`, etc.) so monitors like Flower can track task lifecycle. Equivalent to starting the worker with `--events`.
+</ParamField>
+
+<ParamField path="worker_disable_rate_limits" type="boolean" default="False">
+  Disable all task rate limiting globally on the worker. Overrides per-task rate limits.
+</ParamField>
+
+<ParamField path="worker_hijack_root_logger" type="boolean" default="True">
+  Replace the root Python logger with Celery's logging setup. Disable this if you configure logging yourself before starting the worker.
+</ParamField>
+
+<ParamField path="worker_redirect_stdouts" type="boolean" default="True">
+  Redirect `stdout` and `stderr` to the Celery log system so print statements in tasks appear in the worker log.
+</ParamField>
+
+<ParamField path="worker_redirect_stdouts_level" type="string" default="WARNING">
+  Log level at which redirected stdout/stderr output is emitted.
+</ParamField>
+
+<ParamField path="worker_state_db" type="string" default="None">
+  Path to the persistent worker state database (revoked tasks, etc.). Used with `celery worker --statedb`.
+</ParamField>
+
+<ParamField path="worker_cancel_long_running_tasks_on_connection_loss" type="boolean" default="False">
+  Cancel tasks that are currently executing if the worker loses its broker connection. Prevents zombie tasks from running indefinitely when the broker is unavailable.
+</ParamField>
+
+<ParamField path="worker_enable_remote_control" type="boolean" default="True">
+  Allow remote control commands (inspect, control) to be sent to this worker. Disable in hardened environments where you do not need runtime management.
+</ParamField>
+
+<ParamField path="worker_deduplicate_successful_tasks" type="boolean" default="False">
+  Skip executing a task if a result already exists in the backend for its task ID. Useful for exactly-once semantics when `task_acks_late` is `True`.
+</ParamField>
+
+---
+
+## Beat settings
+
+Settings for the `celery beat` periodic task scheduler.
+
+<ParamField path="beat_schedule" type="dict" default="{}">
+  The periodic task schedule. Each key is a human-readable name; each value is a dict defining the task, schedule, and optional arguments.
+
+  ```python
+  from celery.schedules import crontab
+  from datetime import timedelta
+
+  beat_schedule = {
+      'hourly-report': {
+          'task': 'proj.tasks.generate_report',
+          'schedule': crontab(minute=0),          # top of every hour
+          'args': (),
+          'kwargs': {'format': 'pdf'},
+          'options': {'queue': 'reports'},
+      },
+      'thirty-second-ping': {
+          'task': 'proj.tasks.ping',
+          'schedule': timedelta(seconds=30),
+      },
+  }
+  ```
+</ParamField>
+
+<ParamField path="beat_scheduler" type="string" default="celery.beat:PersistentScheduler">
+  Dotted Python path to the scheduler class. Switch to `django_celery_beat.schedulers:DatabaseScheduler` to manage schedules through your Django database.
+</ParamField>
+
+<ParamField path="beat_schedule_filename" type="string" default="celerybeat-schedule">
+  Path to the schedule database file used by `PersistentScheduler`. The `.db` extension is appended automatically by the shelve backend.
+</ParamField>
+
+<ParamField path="beat_sync_every" type="integer" default="0">
+  Number of tasks after which the scheduler syncs its state to disk. `0` means sync on every tick. Increase this to reduce disk I/O at the cost of potentially losing a few tasks' schedule state if beat crashes.
+</ParamField>
+
+<ParamField path="beat_max_loop_interval" type="float" default="0">
+  Maximum seconds beat sleeps between scheduling iterations. `0` lets the scheduler choose (typically 5 minutes for `PersistentScheduler`). Lower values increase broker traffic but make beat more responsive to new schedules.
+</ParamField>
+
+---
+
+## Queue and routing settings
+
+Settings that control how tasks are routed to queues and exchanges.
+
+<ParamField path="task_queues" type="dict" default="None">
+  A dict (or list) of `kombu.Queue` objects that declare the queues your workers consume from. When `None`, Celery uses `task_default_queue` automatically.
+
+  ```python
+  from kombu import Queue, Exchange
+
+  task_queues = {
+      'hipri': Queue('hipri', Exchange('hipri'), routing_key='hipri'),
+      'default': Queue('default', Exchange('default'), routing_key='default'),
+      'lopri': Queue('lopri', Exchange('lopri'), routing_key='lopri'),
+  }
+  ```
+</ParamField>
+
+<ParamField path="task_default_queue" type="string" default="celery">
+  The name of the default queue. Tasks without an explicit routing configuration are sent here.
+</ParamField>
+
+<ParamField path="task_default_queue_type" type="string" default="classic">
+  Queue type for auto-created default queues. Set to `'quorum'` to use RabbitMQ quorum queues.
+</ParamField>
+
+<ParamField path="task_default_exchange" type="string" default="None">
+  Default exchange name. When `None`, Celery derives the exchange name from `task_default_queue`.
+</ParamField>
+
+<ParamField path="task_default_exchange_type" type="string" default="direct">
+  AMQP exchange type used for the default exchange: `'direct'`, `'topic'`, `'fanout'`, or `'headers'`.
+</ParamField>
+
+<ParamField path="task_default_routing_key" type="string" default="None">
+  Default routing key for messages published to the default exchange. Derived from `task_default_queue` when not set.
+</ParamField>
+
+<ParamField path="task_routes" type="any" default="None">
+  A router or list of routers that map task names to queue/exchange/routing-key configurations. Accepts a dict, a callable, or a dotted path to a class that implements `route_for_task`.
+
+  ```python
+  # Static dict router
+  task_routes = {
+      'proj.tasks.send_email': {'queue': 'email'},
+      'proj.tasks.image_resize': {'queue': 'media', 'routing_key': 'media.image'},
+  }
+  ```
+
+  ```python
+  # Pattern-based router
+  task_routes = {
+      'proj.tasks.media.*': {'queue': 'media'},
+  }
+  ```
+</ParamField>
+
+<ParamField path="task_create_missing_queues" type="boolean" default="True">
+  Automatically declare queues that are referenced in `task_routes` or `--queues` but not defined in `task_queues`. Disable in environments where queue creation must be controlled externally.
+</ParamField>
+
+<ParamField path="task_create_missing_queue_type" type="string" default="classic">
+  Queue type (`'classic'` or `'quorum'`) for auto-created queues when `task_create_missing_queues` is `True`.
+</ParamField>
+
+---
+
+## General settings
+
+<ParamField path="timezone" type="string" default="UTC">
+  Time zone for beat schedules and datetime results. Use a [tz database name](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) such as `'America/New_York'` or `'Europe/London'`.
+
+  ```python
+  timezone = 'America/New_York'
+  ```
+</ParamField>
+
+<ParamField path="enable_utc" type="boolean" default="True">
+  Store and convert datetimes as UTC internally. Leave this enabled unless you have a specific reason to use local time.
+</ParamField>
+
+<ParamField path="imports" type="tuple" default="()">
+  List (or tuple) of Python modules to import on worker startup. Use this to ensure task modules are registered without modifying `INSTALLED_APPS` or the worker command line.
+
+  ```python
+  imports = ('myapp.tasks', 'otherapp.tasks')
+  ```
+</ParamField>
+
+<ParamField path="include" type="tuple" default="()">
+  Additional modules to import on startup. Similar to `imports`; both lists are merged.
+</ParamField>
+
+---
+
+## Minimal production config example
+
+```python
+# celeryconfig.py
+
+# Broker
+broker_url = 'redis://redis:6379/0'
+broker_connection_retry_on_startup = True
+
+# Results
+result_backend = 'redis://redis:6379/1'
+result_expires = 3600  # 1 hour
+
+# Serialization
+task_serializer = 'json'
+result_serializer = 'json'
+accept_content = ['json']
+
+# Timezone
+timezone = 'UTC'
+enable_utc = True
+
+# Task behaviour
+task_acks_late = True
+task_reject_on_worker_lost = True
+task_track_started = True
+
+# Worker
+worker_prefetch_multiplier = 1      # one task at a time per slot
+worker_max_tasks_per_child = 1000   # recycle workers to limit memory growth
+worker_max_memory_per_child = 256_000  # 250 MiB cap
+
+# Routing
+task_default_queue = 'default'
+task_queues = {
+    'default': {},
+    'high': {},
+    'low': {},
+}
+task_routes = {
+    'myapp.tasks.critical': {'queue': 'high'},
+    'myapp.tasks.background': {'queue': 'low'},
+}
+
+# Beat
+beat_schedule = {}  # define your periodic tasks here
+```

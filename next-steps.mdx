@@ -1,0 +1,410 @@
+---
+title: "Next Steps: Routing, Canvas, and Periodic Tasks"
+description: "Deepen your Celery knowledge: call tasks with advanced options, compose workflows with canvas primitives, manage workers, and schedule periodic jobs."
+---
+
+Once you have a worker running and a basic task executing, you are ready to explore what makes Celery powerful in production: flexible task invocation, composable workflows, multiple concurrency models, and reliable scheduling. This guide builds on the project layout introduced in the quickstart and covers the features you will reach for most often.
+
+## Project layout
+
+For anything beyond a single-file script, split your Celery app instance and your tasks into separate modules:
+
+```text
+src/
+  proj/
+    __init__.py
+    celery.py
+    tasks.py
+```
+
+**`proj/celery.py`** — defines the application instance:
+
+```python proj/celery.py
+from celery import Celery
+
+app = Celery('proj',
+             broker='amqp://',
+             backend='rpc://',
+             include=['proj.tasks'])
+
+# Optional configuration, see the application user guide.
+app.conf.update(
+    result_expires=3600,
+)
+
+if __name__ == '__main__':
+    app.start()
+```
+
+**`proj/tasks.py`** — imports the app and registers tasks:
+
+```python proj/tasks.py
+from .celery import app
+
+
+@app.task
+def add(x, y):
+    return x + y
+
+
+@app.task
+def mul(x, y):
+    return x * y
+
+
+@app.task
+def xsum(numbers):
+    return sum(numbers)
+```
+
+Start the worker from the `src/` directory:
+
+```bash
+celery -A proj worker -l INFO
+```
+
+## Calling tasks
+
+Celery provides three ways to invoke a task. Each returns an `AsyncResult` (or `None` for direct calls).
+
+### `.delay()` — simple dispatch
+
+```python
+from proj.tasks import add
+
+add.delay(2, 2)
+```
+
+`.delay()` is a shorthand for `.apply_async()` with positional arguments only.
+
+### `.apply_async()` — full control
+
+```python
+from proj.tasks import add
+
+# Send to a specific queue, execute after 10 seconds
+add.apply_async((2, 2), queue='lopri', countdown=10)
+```
+
+Common options accepted by `.apply_async()`:
+
+| Option | Type | Description |
+|---|---|---|
+| `countdown` | int | Delay execution by this many seconds. |
+| `eta` | datetime | Run at this exact UTC datetime. |
+| `queue` | str | Send the message to this named queue. |
+| `expires` | int or datetime | Discard the task if not started by this time. |
+| `retry` | bool | Retry on connection error (default: `True`). |
+
+### Direct call — bypasses the broker
+
+```python
+add(2, 2)   # returns 4, runs in the current process
+```
+
+Use direct calls only in tests or when you explicitly want synchronous execution.
+
+## Task states and results
+
+Every task invocation gets a unique UUID (the task ID). Use the `AsyncResult` object to monitor its lifecycle:
+
+```python
+from proj.tasks import add
+
+res = add.delay(2, 2)
+
+res.id              # 'd6b3aea2-fb9b-4ebc-8da4-848818db9114'
+res.ready()         # False → True once finished
+res.successful()    # True if state is SUCCESS
+res.failed()        # True if state is FAILURE
+res.get(timeout=1)  # Blocks and returns 4, or raises on failure
+res.state           # 'PENDING', 'STARTED', 'SUCCESS', 'FAILURE', 'RETRY'
+```
+
+A typical task progresses through these states:
+
+```text
+PENDING → STARTED → SUCCESS
+```
+
+If a task is retried, the sequence extends:
+
+```text
+PENDING → STARTED → RETRY → STARTED → RETRY → STARTED → SUCCESS
+```
+
+<Note>
+  `STARTED` is only recorded when `task_track_started = True` is set in your config, or the task is decorated with `@app.task(track_started=True)`.
+</Note>
+
+<Warning>
+  Call `.get()` or `.forget()` on every `AsyncResult` you create. Backends accumulate result data until you explicitly retrieve or discard it.
+</Warning>
+
+To suppress exception propagation:
+
+```python
+res = add.delay(2, '2')          # will raise TypeError
+res.get(propagate=False)         # returns the exception instance instead
+res.traceback                    # original traceback string
+```
+
+## Canvas: composing workflows
+
+Canvas lets you build pipelines by connecting task signatures. A *signature* wraps a task call — its arguments and options — into an object you can pass around, serialize, or combine with other signatures.
+
+```python
+from proj.tasks import add
+
+# Full signature: add(2, 2) with a 10-second countdown
+add.signature((2, 2), countdown=10)
+
+# Shorthand using .s()
+add.s(2, 2)
+
+# Partial signature (one argument missing)
+partial = add.s(2)   # add(?, 2)
+partial.delay(8).get()   # resolves to add(8, 2) → 10
+```
+
+### Groups — parallel execution
+
+A `group` dispatches a list of tasks in parallel and returns their results in order:
+
+```python
+from celery import group
+from proj.tasks import add
+
+group(add.s(i, i) for i in range(10))().get()
+# [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]
+```
+
+Partial group — supply the missing argument at call time:
+
+```python
+g = group(add.s(i) for i in range(10))
+g(10).get()
+# [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+```
+
+### Chains — sequential pipelines
+
+A `chain` links tasks so that the return value of each task is passed as the first argument to the next:
+
+```python
+from celery import chain
+from proj.tasks import add, mul
+
+# (4 + 4) * 8 = 64
+chain(add.s(4, 4) | mul.s(8))().get()   # 64
+
+# Partial chain: (? + 4) * 8
+g = chain(add.s(4) | mul.s(8))
+g(4).get()   # 64
+```
+
+The `|` operator is syntactic sugar for chaining:
+
+```python
+(add.s(4, 4) | mul.s(8))().get()   # 64
+```
+
+### Chords — parallel fan-out with a callback
+
+A `chord` is a group with a callback task that runs after all tasks in the group have completed:
+
+```python
+from celery import chord
+from proj.tasks import add, xsum
+
+# Sum of [0+0, 1+1, ..., 9+9] = 90
+chord((add.s(i, i) for i in range(10)), xsum.s())().get()   # 90
+```
+
+A group piped into another task is automatically converted into a chord:
+
+```python
+(group(add.s(i, i) for i in range(10)) | xsum.s())().get()   # 90
+```
+
+Because canvas primitives are themselves signatures, you can combine them freely:
+
+```python
+upload_document.s(file) | group(apply_filter.s() for filter in filters)
+```
+
+## Worker concurrency
+
+By default the worker uses the **prefork** pool with one process per CPU core. You can change the pool and concurrency count at startup:
+
+```bash
+# Use 4 prefork worker processes (CPU-bound tasks)
+celery -A proj worker -l INFO --concurrency=4
+
+# Use Eventlet for high-concurrency I/O-bound tasks
+celery -A proj worker -l INFO --pool=eventlet --concurrency=500
+
+# Use gevent
+celery -A proj worker -l INFO --pool=gevent --concurrency=500
+
+# Single-threaded (useful for debugging)
+celery -A proj worker -l INFO --pool=solo
+```
+
+<Tip>
+  For I/O-bound tasks (HTTP calls, database queries), Eventlet or gevent can handle far more concurrent work than prefork with the same number of CPU cores. For CPU-bound tasks, stick with prefork.
+</Tip>
+
+### Running workers in the background
+
+Use `celery multi` to manage daemonized workers:
+
+```bash
+# Start a worker named w1
+celery multi start w1 -A proj -l INFO
+
+# Restart it
+celery multi restart w1 -A proj -l INFO
+
+# Stop gracefully (waits for in-flight tasks)
+celery multi stopwait w1 -A proj -l INFO
+```
+
+Store pid and log files in dedicated directories to avoid collisions:
+
+```bash
+mkdir -p /var/run/celery /var/log/celery
+
+celery multi start w1 -A proj -l INFO \
+    --pidfile=/var/run/celery/%n.pid \
+    --logfile=/var/log/celery/%n%I.log
+```
+
+## Task routing
+
+Route specific tasks to dedicated queues using `task_routes`:
+
+```python proj/celery.py
+app.conf.update(
+    task_routes={
+        'proj.tasks.add': {'queue': 'hipri'},
+    },
+)
+```
+
+Or specify the queue per-call:
+
+```python
+from proj.tasks import add
+
+add.apply_async((2, 2), queue='hipri')
+```
+
+Start a worker that consumes from a specific queue:
+
+```bash
+celery -A proj worker -Q hipri
+```
+
+Consume from multiple queues at once:
+
+```bash
+celery -A proj worker -Q hipri,celery
+```
+
+## Remote control and inspection
+
+When using RabbitMQ or Redis as the broker, you can inspect and control running workers at runtime without restarting them:
+
+```bash
+# See what tasks each worker is currently executing
+celery -A proj inspect active
+
+# See registered tasks across all workers
+celery -A proj inspect registered
+
+# List all online workers
+celery -A proj status
+
+# Rate-limit a task type at runtime
+celery -A proj control rate_limit proj.tasks.add 10/m
+
+# Enable event emission for monitoring
+celery -A proj control enable_events
+```
+
+Target a specific worker with `--destination`:
+
+```bash
+celery -A proj inspect active --destination=celery@example.com
+```
+
+## Periodic tasks
+
+Celery Beat is the built-in scheduler. It reads a schedule from your configuration and dispatches tasks at the right times.
+
+Define a schedule directly in your app configuration:
+
+```python proj/celery.py
+from celery.schedules import crontab
+
+app.conf.beat_schedule = {
+    'add-every-30-seconds': {
+        'task': 'proj.tasks.add',
+        'schedule': 30.0,
+        'args': (16, 16),
+    },
+    'multiply-at-midnight': {
+        'task': 'proj.tasks.mul',
+        'schedule': crontab(hour=0, minute=0),
+        'args': (4, 4),
+    },
+}
+app.conf.timezone = 'UTC'
+```
+
+Start Beat alongside a worker:
+
+```bash
+# Run beat and worker as separate processes (recommended for production)
+celery -A proj beat -l INFO
+celery -A proj worker -l INFO
+
+# Combined (development only — not for production)
+celery -A proj worker -l INFO -B
+```
+
+<Warning>
+  Run only one Beat instance at a time. Multiple Beat processes will dispatch duplicate tasks.
+</Warning>
+
+## Timezone
+
+All internal times and task ETAs use UTC. To convert incoming times to a different local timezone, set `timezone`:
+
+```python
+app.conf.timezone = 'Europe/London'
+```
+
+## Go deeper
+
+<CardGroup cols={2}>
+  <Card title="Canvas user guide" icon="diagram-project" href="/guide/canvas">
+    Full reference for signatures, groups, chains, chords, maps, starmap, and chunks.
+  </Card>
+  <Card title="Calling tasks" icon="phone" href="/guide/calling">
+    Complete reference for `.delay()`, `.apply_async()`, ETA, countdown, retries, and the calling API.
+  </Card>
+  <Card title="Workers guide" icon="server" href="/guide/workers">
+    Worker configuration, signal handling, autoscaling, and pool options in depth.
+  </Card>
+  <Card title="Periodic tasks" icon="calendar" href="/guide/periodic-tasks">
+    Full Celery Beat documentation including dynamic schedules and database-backed schedulers.
+  </Card>
+  <Card title="Routing guide" icon="route" href="/guide/routing">
+    AMQP exchanges, task priorities, and advanced routing topologies.
+  </Card>
+  <Card title="Monitoring" icon="chart-line" href="/guide/monitoring">
+    Flower, `celery events`, and the remote control API for real-time visibility.
+  </Card>
+</CardGroup>
